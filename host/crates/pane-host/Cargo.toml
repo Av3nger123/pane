@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 pane-core = { path = "../pane-core" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 base64 = "0.22"
@@ -24,7 +25,8 @@ wry = "0.57"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSError", "NSDictionary", "NSArray", "NSObject", "NSURLAuthenticationChallenge", "NSURLProtectionSpace", "NSURLCredential", "block2"] }
-objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSApplication", "NSResponder", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView"] }
+security-framework = "3"
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKContentWorld", "WKFrameInfo", "WKNavigationDelegate", "block2"] }
 
 [dev-dependencies]

@@ -10,6 +10,11 @@
 //      folders are removed after the first load
 //   3. app B does not see app A's localStorage, and each app has its own WebKit
 //      data store
+//   4. window.pane (the bridge): pane.app, no call/send/on, store, secrets (real
+//      Keychain, skipped when CI is set), openExternal, dialogs (answered by
+//      PANE_HOST_TEST_DIALOGS), updates errors, pane.window.open with remembered
+//      bounds, locked-down window.pane/__pane, and that a message posted from an
+//      about:blank frame is ignored
 // Needs a debug build: cargo build -p pane-host (in host/). Run: npm run test:host
 
 const assert = require('node:assert/strict');
@@ -177,9 +182,10 @@ async function main() {
     makeApp(work, { ...A, version: '1.2.0', domain, connect: [api] });
     fs.cpSync(path.join(work, `src-${A.id}-1.2.0`), path.join(aDir, 'staged'), { recursive: true });
 
-    const runApp = async (app, { trustTestCa = true } = {}) => {
+    const runApp = async (app, { trustTestCa = true, testDialogs = true } = {}) => {
       const socket = path.join(work, `${app.id}.sock`);
       const runEnv = { ...env, PANE_HOST_TEST_SOCKET: socket, PANE_HOST_TEST_OPEN_LOG: openLog };
+      if (testDialogs) runEnv.PANE_HOST_TEST_DIALOGS = '{"message":1}';
       if (trustTestCa) runEnv.PANE_HOST_TEST_CA = tls.ca;
       const child = spawn(HOST, ['run', app.id], {
         env: runEnv,
@@ -260,6 +266,144 @@ async function main() {
     assert.ok(opened.includes('https://example.net/path'), opened.join(', '));
     ok(`clicking a link to https://example.org/ leaves the page where it is and opens the browser (${opened.join(', ')})`);
 
+    // ---- the bridge: window.pane ----
+    const pane = await a.page.eval(`
+      return {
+        type: typeof window.pane,
+        app: JSON.parse(JSON.stringify(pane.app)),
+        appFrozen: Object.isFrozen(pane.app),
+        paneFrozen: Object.isFrozen(pane),
+        call: pane.call === undefined, send: pane.send === undefined, on: pane.on === undefined,
+        bridge: typeof window.__pane,
+      };`);
+    assert.equal(pane.type, 'object');
+    assert.deepEqual({ ...pane.app, pane: typeof pane.app.pane }, { id: A.id, name: A.name, version: '1.2.0', dev: false, pane: 'string' });
+    assert.ok(pane.appFrozen && pane.paneFrozen);
+    assert.ok(pane.call && pane.send && pane.on, 'pane.call, pane.send and pane.on are not defined');
+    assert.equal(pane.bridge, 'object');
+    ok(`pane.app is ${JSON.stringify(pane.app)}, frozen; pane.call, pane.send and pane.on are undefined`);
+
+    const store = await a.page.eval(`
+      await pane.store.set('k', 1);
+      const got = await pane.store.get('k');
+      await pane.store.set('o', { n: [1, null, 'x'] });
+      return { got, missing: (await pane.store.get('nope')) === undefined, o: await pane.store.get('o'), keys: await pane.store.keys() };`);
+    assert.deepEqual(store, { got: 1, missing: true, o: { n: [1, null, 'x'] }, keys: ['k', 'o'] });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, 'data', A.id, 'store.json'), 'utf8')), { k: 1, o: { n: [1, null, 'x'] } });
+    ok('pane.store.set("k", 1), then get("k") === 1; the value is in data/<id>/store.json');
+
+    // window.pane and window.__pane cannot be replaced or removed by page script.
+    const locked = await a.page.eval(`
+      const out = {};
+      const before = window.pane;
+      window.pane = { store: { get: async () => 'spoofed' } }; // ignored in sloppy mode
+      out.deleted = delete window.pane;
+      try { Object.defineProperty(window, 'pane', { value: 1 }); out.define = 'allowed'; } catch (e) { out.define = e.name; }
+      try { Object.defineProperty(window, '__pane', { value: 1 }); out.defineBridge = 'allowed'; } catch (e) { out.defineBridge = e.name; }
+      try { window.__pane = {}; } catch {}
+      out.same = window.pane === before;
+      out.get = await window.pane.store.get('k');
+      const desc = Object.getOwnPropertyDescriptor(window, 'pane');
+      out.desc = { writable: desc.writable, configurable: desc.configurable };
+      return out;`);
+    assert.deepEqual(locked, { deleted: false, define: 'TypeError', defineBridge: 'TypeError', same: true, get: 1, desc: { writable: false, configurable: false } });
+    ok('window.pane and window.__pane are non-writable and non-configurable; a spoofing assignment changes nothing');
+
+    // Bad arguments are refused by the host with code "invalid" (a rejected promise with .code).
+    const bad = await a.page.eval(`
+      const code = async (p) => { try { await p; return 'resolved'; } catch (e) { return e.code + ': ' + e.message; } };
+      return {
+        key: await code(pane.store.get('bad key')),
+        big: await code(pane.store.set('big', 'x'.repeat(1024 * 1024 + 1))),
+        file: await code(pane.openExternal('file:///Applications/Calculator.app')),
+        origin: await code(pane.window.open('https://example.com/x')),
+      };`);
+    assert.match(bad.key, /^invalid: /);
+    assert.match(bad.big, /^failed: pane\.store is full \(1 MB\)/);
+    assert.match(bad.file, /^invalid: /);
+    assert.match(bad.origin, /^invalid: pane\.window\.open opens pages of this app only/);
+    ok('invalid arguments reject with a code (store key, 1 MB cap, file: URL, other-origin window)');
+
+    assert.equal(await a.page.eval(`return await pane.openExternal('https://example.org/bridge?x=1')`), true);
+    await waitFor(() => fs.readFileSync(openLog, 'utf8').includes('https://example.org/bridge?x=1'), 'openExternal to reach the open log', 5000);
+    ok('pane.openExternal("https://example.org/bridge?x=1") goes to the browser hand-off');
+
+    const dialogs = await a.page.eval(`
+      return { confirm: await pane.dialog.confirm('Delete it?', { okLabel: 'Delete' }),
+               message: await pane.dialog.message({ message: 'Pick one', buttons: ['A', 'B', 'C'] }) };`);
+    assert.deepEqual(dialogs, { confirm: false, message: 1 });
+    ok('pane.dialog.confirm and pane.dialog.message answer through the test hook (confirm false, message button 1)');
+
+    const upd = await a.page.eval(`
+      let msg;
+      try { await pane.updates.check(); msg = 'resolved'; } catch (e) { msg = e.code + ': ' + e.message; }
+      const stop = pane.updates.onProgress(() => {});
+      const stopReady = pane.updates.onReady(() => {});
+      return { msg, stops: [typeof stop, typeof stopReady] };`);
+    assert.match(upd.msg, /^failed: .*update address/);
+    assert.deepEqual(upd.stops, ['function', 'function']);
+    ok(`pane.updates.check() reaches pane-core (${upd.msg})`);
+
+    if (process.env.CI) {
+      console.log('skip  pane.secrets (CI is set: no login Keychain)');
+    } else {
+      const secrets = await a.page.eval(`
+        const out = { before: await pane.secrets.get('e2e-token') };
+        try {
+          await pane.secrets.set('e2e-token', 's3cret');
+          out.after = await pane.secrets.get('e2e-token');
+        } finally {
+          await pane.secrets.delete('e2e-token');
+        }
+        out.deleted = await pane.secrets.get('e2e-token');
+        return out;`);
+      assert.deepEqual(secrets, { before: null, after: 's3cret', deleted: null });
+      ok(`pane.secrets round-trips through the Keychain (service dev.pane.app.${A.id}) and is removed`);
+    }
+
+    // A message posted from an about:blank frame is dropped; the same from the page works.
+    const frame = await a.page.eval(`
+      const f = document.createElement('iframe');
+      document.body.append(f);
+      const w = f.contentWindow;
+      const out = { pane: typeof w.pane, ipc: typeof w.ipc, handler: typeof w.webkit.messageHandlers.ipc };
+      w.webkit.messageHandlers.ipc.postMessage(JSON.stringify({ id: 1, method: 'store.set', args: ['spoof', 'from the frame'] }));
+      await new Promise((r) => setTimeout(r, 700));
+      out.spoof = (await pane.store.get('spoof')) === undefined ? 'absent' : 'present';
+      window.ipc.postMessage(JSON.stringify({ id: 2, method: 'store.set', args: ['fromPage', 'ok'] }));
+      await new Promise((r) => setTimeout(r, 700));
+      out.fromPage = await pane.store.get('fromPage');
+      f.remove();
+      return out;`);
+    assert.deepEqual(frame, { pane: 'undefined', ipc: 'undefined', handler: 'object', spoof: 'absent', fromPage: 'ok' });
+    ok('a message from an about:blank frame (no window.pane there) is ignored; the page\'s own message is handled');
+    await a.page.eval(`await pane.store.delete('fromPage'); return true;`);
+
+    // pane.window.open: another window of the app, bounds remembered by key.
+    const second = await a.page.eval(`
+      const num = await pane.window.open('index.html#second', { width: 400, height: 300, key: 'second', title: 'Second' });
+      const again = await pane.window.open('index.html', { key: 'second' });
+      return { num, again };`);
+    assert.deepEqual(second, { num: 2, again: 2 });
+    assert.equal((await a.page.request({ windowCount: true })).value, 2);
+    await waitFor(async () => (await a.page.request({ window: 2, eval: 'return document.readyState === "complete" && typeof pane === "object"' })).value === true, 'the second window', 15000);
+    assert.equal((await a.page.request({ window: 2, eval: 'return location.href' })).value, `pane-app://${A.key}/index.html#second`);
+    assert.equal((await a.page.request({ window: 2, eval: 'return pane.store.get("k")' })).value, 1);
+    assert.equal(await a.page.eval('return location.href'), `pane-app://${A.key}/index.html`);
+    ok('pane.window.open("index.html#second", {key}) opened window 2 with its own pane; the same key again focuses it');
+    await a.page.request({ window: 2, eval: 'setTimeout(() => pane.window.close(), 0); return true;' });
+    await waitFor(async () => (await a.page.request({ windowCount: true })).value === 1, 'window 2 to close', 10000);
+    const windowsFile = JSON.parse(fs.readFileSync(path.join(home, 'data', A.id, 'windows.json'), 'utf8'));
+    assert.equal(windowsFile.second.width, 400);
+    assert.equal(windowsFile.second.height, 300);
+    const third = await a.page.eval(`return await pane.window.open('index.html', { key: 'second', width: 700, height: 700 })`);
+    assert.equal(third, 3);
+    await waitFor(async () => (await a.page.request({ window: 3, eval: 'return document.readyState === "complete"' })).value === true, 'the reopened window', 15000);
+    assert.deepEqual((await a.page.request({ window: 3, eval: 'return [innerWidth, innerHeight]' })).value, [400, 300]);
+    ok(`window "second" closed and reopened at its remembered size (${JSON.stringify(windowsFile.second)}), not the 700x700 asked for`);
+    await a.page.request({ window: 3, eval: 'setTimeout(() => pane.window.close(), 0); return true;' });
+    await waitFor(async () => (await a.page.request({ windowCount: true })).value === 1, 'window 3 to close', 10000);
+
     // Older version folders go after the first successful load.
     await waitFor(() => !fs.existsSync(path.join(aDir, '1.0.0')) && !fs.existsSync(path.join(aDir, '1.1.0')), 'A 1.0.0 and 1.1.0 to be removed', 10000);
     assert.ok(fs.existsSync(path.join(aDir, '1.2.0', 'index.html')));
@@ -273,6 +417,7 @@ async function main() {
       try { return (await a.page.eval('return document.body && document.body.innerText')).includes('Host Test A stopped working'); } catch { return false; }
     }, 'the error page', 15000);
     assert.equal(await a.page.eval('return document.getElementById("pane-reload").textContent'), 'Reload');
+    assert.equal(await a.page.eval('return typeof window.pane + " " + typeof window.__pane'), 'undefined undefined', 'the error page has no window.pane');
     await a.page.eval('document.getElementById("pane-reload").click(); return true;');
     await waitFor(async () => {
       try { return (await a.page.eval('return location.origin === "pane-app://' + A.key + '" && window.appLoaded === true')); } catch { return false; }
@@ -283,7 +428,7 @@ async function main() {
     await quit(a.child);
 
     // ---- app B: its own origin and data; run without the test CA ----
-    const b = await runApp(B, { trustTestCa: false });
+    const b = await runApp(B, { trustTestCa: false, testDialogs: false });
     assert.equal(await b.page.eval('return location.origin'), `pane-app://${B.key}`);
     assert.equal(await b.page.eval('return localStorage.getItem("who")'), null);
     await b.page.eval(`localStorage.setItem('who', 'B'); return true;`);
@@ -300,6 +445,21 @@ async function main() {
     assert.deepEqual(untrusted.violations, []);
     assert.equal(connectHits.length, hitsBefore, 'no request reached the server over an untrusted connection');
     ok('without PANE_HOST_TEST_CA the connect fetch is refused on the certificate (no CSP violation, no request served)');
+
+    // A real native alert (no test answer): a sheet opens on the window, a second one is
+    // refused while it is open, and pressing a button settles the call.
+    await b.page.eval(`window.__confirm = pane.dialog.confirm('Really?', { okLabel: 'Yes', detail: 'It cannot be undone.' }); return true;`);
+    await waitFor(async () => (await b.page.request({ sheet: true })).value === true, 'the alert sheet', 10000);
+    const refused2 = await b.page.eval(`try { await pane.dialog.message({ message: 'again' }); return 'resolved'; } catch (e) { return e.code + ': ' + e.message; }`);
+    assert.match(refused2, /^failed: A dialog is already open/);
+    assert.equal((await b.page.request({ sheet: 0 })).value, true);
+    assert.equal(await b.page.eval('return await window.__confirm'), true);
+    await waitFor(async () => (await b.page.request({ sheet: true })).value === false, 'the alert sheet to go', 5000);
+    await b.page.eval(`window.__confirm = pane.dialog.confirm('Really?'); return true;`);
+    await waitFor(async () => (await b.page.request({ sheet: true })).value === true, 'the second alert sheet', 10000);
+    await b.page.request({ sheet: 1 });
+    assert.equal(await b.page.eval('return await window.__confirm'), false);
+    ok('pane.dialog.confirm shows a native sheet on the window; a second one is refused meanwhile; button 0 gives true, button 1 false');
     b.page.close();
     await quit(b.child);
 

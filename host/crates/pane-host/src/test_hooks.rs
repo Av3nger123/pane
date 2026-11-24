@@ -6,6 +6,10 @@
 //!   (it may `await` and `return`) and answers `{"value": <JSON of the result>}` or
 //!   `{"error": "<message>"}`. `{"webContentPid": true}` answers the page's WebContent
 //!   process id (to test crashes).
+//!   Either request may carry `"window": <number>` (1 is the main window). `{"windowCount":
+//!   true}` answers how many windows are open. `{"sheet": true}` says whether the window has a
+//!   native alert open, and `{"sheet": <n>}` ends it as if button `n` was pressed.
+//! - `PANE_HOST_TEST_DIALOGS='{"message": <button index>}'`: native alerts answer at once.
 //! - `PANE_HOST_TEST_OPEN_LOG=<file>`: links that would open in the default browser are
 //!   appended to the file instead.
 //! - `PANE_HOST_TEST_CA=<pem>`: server certificates issued by this CA are trusted, for the
@@ -36,11 +40,27 @@ use crate::app_window::HostEvent;
 pub enum TestCmd {
     Eval(String),
     WebContentPid,
+    WindowCount,
+    /// `{"sheet": true}` answers whether the window has a native alert open;
+    /// `{"sheet": <n>}` ends it as if button `n` was pressed.
+    Sheet(Option<usize>),
 }
 
 pub struct TestRequest {
     pub cmd: TestCmd,
+    /// Which window it is for: 1 is the app's main window, others are the numbers
+    /// `pane.window.open` returns.
+    pub window: u32,
     pub reply: Sender<String>,
+}
+
+// ---- dialog answers ----
+
+/// `PANE_HOST_TEST_DIALOGS='{"message":0}'`: the button index native alerts answer with,
+/// instead of showing them (as `PANE_TEST_DIALOGS` does in today's runtime).
+pub fn dialog_answer() -> Option<usize> {
+    let raw = std::env::var("PANE_HOST_TEST_DIALOGS").ok()?;
+    serde_json::from_str::<serde_json::Value>(&raw).ok()?.get("message")?.as_u64().map(|n| n as usize)
 }
 
 // ---- open log ----
@@ -88,13 +108,18 @@ fn serve_client(stream: UnixStream, proxy: EventLoopProxy<HostEvent>) {
                     Some(TestCmd::Eval(js.to_string()))
                 } else if v.get("webContentPid").is_some() {
                     Some(TestCmd::WebContentPid)
+                } else if let Some(sheet) = v.get("sheet") {
+                    Some(TestCmd::Sheet(sheet.as_u64().map(|n| n as usize)))
+                } else if v.get("windowCount").is_some() {
+                    Some(TestCmd::WindowCount)
                 } else {
                     None
                 };
                 match cmd {
                     Some(cmd) => {
                         let (tx, rx) = channel();
-                        if proxy.send_event(HostEvent::Test(TestRequest { cmd, reply: tx })).is_err() {
+                        let window = v.get("window").and_then(|w| w.as_u64()).unwrap_or(1) as u32;
+                        if proxy.send_event(HostEvent::Test(TestRequest { cmd, window, reply: tx })).is_err() {
                             return;
                         }
                         rx.recv().unwrap_or_else(|_| error_json("no answer"))
@@ -115,6 +140,15 @@ pub fn handle(webview: &WebView, req: TestRequest) {
     let wk = webview.webview();
     match req.cmd {
         TestCmd::Eval(js) => eval(&wk, &js, req.reply),
+        TestCmd::WindowCount => unreachable!("answered by the event loop"),
+        TestCmd::Sheet(end) => {
+            let window = wk.window();
+            let sheet = window.as_ref().and_then(|w| w.attachedSheet());
+            if let (Some(n), Some(w), Some(sheet)) = (end, &window, &sheet) {
+                w.endSheet_returnCode(sheet, 1000 + n as isize);
+            }
+            let _ = req.reply.send(serde_json::json!({ "value": sheet.is_some() }).to_string());
+        }
         TestCmd::WebContentPid => {
             // Private, debug-only: there is no public way to find the WebContent process.
             let pid: i32 = unsafe { msg_send![&**wk, _webProcessIdentifier] };

@@ -3,36 +3,16 @@
 // Pages get a global `pane`. Backends `import pane from 'pane'` (or require it).
 // Add this package to "types" in tsconfig.json / jsconfig.json.
 //
-// Typed backend calls: describe your backend's exposed functions once and
-// pane.call checks names, arguments and return types.
-//
-//   declare global {
-//     interface PaneBackend {
-//       greet(who: string): string;
-//       save(note: { title: string }): Promise<number>;
-//     }
-//   }
-//   const id = await pane.call('save', { title: 'x' });   // id: number
+// The page API no longer has pane.call, pane.send or pane.on: talk to your own server with
+// fetch (allow its origin in pane.json "connect").
 
 /// <reference path="./backend.d.ts" />
 
 export {};
 
 declare global {
-  /** Augment with your backend's exposed functions to type `pane.call`. */
-  interface PaneBackend {}
-
-  /** Augment with your backend's events to type `pane.on`. */
-  interface PaneEvents {
-    /** The backend process stopped. In installed apps Pane restarts it a few times. */
-    'pane:backend-exit': { code: number; willRestart: boolean; log?: string[] };
-    /** The backend was started again. */
-    'pane:backend-restart': null;
-    /** An app menu item (pane.menu.set) was clicked in this window. */
-    'pane:menu': { id: string };
-    /** A notification from pane.notify was clicked. */
-    'pane:notification-click': { id: string | null };
-  }
+  /** The values "permissions" in pane.json can hold. */
+  type PanePermission = 'notifications' | 'camera' | 'microphone' | 'clipboard' | 'geolocation' | 'files';
 
   interface PaneMenuItem {
     label?: string;
@@ -52,15 +32,33 @@ declare global {
     extensions: string[];
   }
 
+  /**
+   * A file the user picked or chose to save to. Pages never see paths: they read and write
+   * through pane.fs. Handles last until the app quits. (Needs "files" in pane.json permissions.)
+   */
+  interface PaneFileHandle {
+    readonly handle: string;
+    /** The file's name, without its folder. */
+    readonly name: string;
+  }
+
   interface PaneDialogApi {
-    /** The paths the user picked, or [] if cancelled. */
-    open(options?: { title?: string; defaultPath?: string; buttonLabel?: string; filters?: PaneFileFilter[]; multiple?: boolean; directory?: boolean; showHidden?: boolean }): Promise<string[]>;
-    /** The path to save to, or null if cancelled. Pages cannot write files: pass the path to the backend. */
-    save(options?: { title?: string; defaultPath?: string; buttonLabel?: string; filters?: PaneFileFilter[] }): Promise<string | null>;
+    /** The files the user picked, or null if cancelled. Needs the "files" permission. Desktop only. */
+    open(options?: { title?: string; filters?: PaneFileFilter[]; multiple?: boolean }): Promise<PaneFileHandle[] | null>;
+    /** The file to save to, or null if cancelled. Write it with pane.fs.write. Needs the "files" permission. Desktop only. */
+    save(options?: { title?: string; defaultName?: string; filters?: PaneFileFilter[] }): Promise<PaneFileHandle | null>;
     /** The index of the button pressed. */
     message(options: { message: string; detail?: string; type?: 'none' | 'info' | 'warning' | 'error' | 'question'; buttons?: string[]; defaultId?: number; cancelId?: number; title?: string }): Promise<number>;
     /** true if the user pressed the OK button. */
     confirm(message: string, options?: { detail?: string; okLabel?: string; cancelLabel?: string; type?: 'none' | 'info' | 'warning' | 'error' | 'question' }): Promise<boolean>;
+  }
+
+  interface PaneFsApi {
+    /** Reads a file the user picked, up to 100 MB. Text by default. Needs the "files" permission. Desktop only. */
+    read(file: PaneFileHandle, options?: { as?: 'text' }): Promise<string>;
+    read(file: PaneFileHandle, options: { as: 'bytes' }): Promise<Uint8Array>;
+    /** Writes a file the user chose with pane.dialog.save (or picked with open), up to 100 MB. Needs the "files" permission. Desktop only. */
+    write(file: PaneFileHandle, data: string | Uint8Array): Promise<boolean>;
   }
 
   interface PaneMenuApi {
@@ -72,10 +70,14 @@ declare global {
 
   type PaneJson = string | number | boolean | null | PaneJson[] | { [key: string]: PaneJson };
 
+  /** Keys use letters, digits and . _ : - (up to 200 characters). The whole store is up to 1 MB. */
   interface PaneStoreApi {
+    /** undefined if there is no value for this key. */
     get<T extends PaneJson = PaneJson>(key: string): Promise<T | undefined>;
-    set(key: string, value: PaneJson): Promise<boolean>;
+    /** Setting undefined deletes the key. */
+    set(key: string, value: PaneJson | undefined): Promise<boolean>;
     delete(key: string): Promise<boolean>;
+    keys(): Promise<string[]>;
     all(): Promise<Record<string, PaneJson>>;
   }
 
@@ -84,9 +86,7 @@ declare global {
     check(): Promise<{ available: boolean; version: string; notes: string | null }>;
     /** Downloads and checks the update; it installs when the app restarts. */
     download(): Promise<{ version: string }>;
-    /** Uses a .paneapp the app got some other way. */
-    installFile(path: string): Promise<{ version: string }>;
-    /** Quits, installs the waiting update, and reopens the app. */
+    /** Quits, installs the waiting update, and reopens the app. Fails if nothing was downloaded. */
     restartToUpdate(): void;
     /** Download progress, 0 to 1. Returns a function that stops listening. */
     onProgress(listener: (fraction: number) => void): () => void;
@@ -107,7 +107,6 @@ declare global {
     readonly version: string;
     /** Running under `pane dev`. */
     readonly dev: boolean;
-    readonly hasBackend: boolean;
     /** Version of the Pane runtime. */
     readonly pane: string;
   }
@@ -121,37 +120,14 @@ declare global {
   }
 
   interface PaneWindowApi {
-    readonly id: number;
-    readonly isMain: boolean;
-    /** Opens another window of this app. `page` is a file in the ui folder, optionally with #hash or ?query. */
+    /** Opens another window of this app. `page` is a path on the app's own origin, optionally with #hash or ?query. Resolves to the window's number. */
     open(page: string, options?: PaneWindowOptions): Promise<number>;
+    /** Closes this window. Closing the main window quits the app. */
     close(): Promise<boolean>;
-    minimize(): Promise<boolean>;
-    /** Returns true if the window is now maximized. */
-    toggleMaximize(): Promise<boolean>;
-    toggleFullScreen(): Promise<boolean>;
-    setTitle(title: string): Promise<boolean>;
-    focus(): Promise<boolean>;
   }
-
-  type PaneFn = (...args: any[]) => unknown;
-  type PaneMethod = { [K in keyof PaneBackend]: PaneBackend[K] extends PaneFn ? K : never }[keyof PaneBackend];
 
   interface PaneBridge {
     readonly app: PaneAppInfo;
-    /** Calls a function the backend exposed with pane.expose(). */
-    call<K extends PaneMethod>(
-      method: K,
-      ...args: PaneBackend[K] extends PaneFn ? Parameters<PaneBackend[K]> : never
-    ): Promise<PaneBackend[K] extends PaneFn ? Awaited<ReturnType<PaneBackend[K]>> : never>;
-    /** Any other backend function. Names declared in PaneBackend must use the typed form above. */
-    call<T = unknown, M extends string = string>(method: M & (M extends PaneMethod ? never : unknown), ...args: unknown[]): Promise<T>;
-    /** Sends an event to the backend (pane.on in the backend). No answer. */
-    send(event: string, data?: unknown): void;
-    /** Listens for backend events. Returns a function that stops listening. */
-    on<K extends keyof PaneEvents>(event: K, listener: (data: PaneEvents[K]) => void): () => void;
-    on(event: '*', listener: (event: string, data: unknown) => void): () => void;
-    on<T = unknown>(event: string, listener: (data: T) => void): () => void;
     readonly window: PaneWindowApi;
     /** Opens an http(s) or mailto link in the user's browser or mail app. */
     openExternal(url: string): Promise<boolean>;
@@ -160,12 +136,12 @@ declare global {
      * The first call also receives anything that arrived before the page loaded.
      * Treat URLs and file contents as untrusted input. Returns a function that stops listening.
      */
-    onOpen(listener: (request: { kind: 'url'; url: string } | { kind: 'file'; path: string }) => void): () => void;
-    /** The path of a File from drag and drop or <input type="file">, to pass to the backend. */
-    pathForFile(file: File): string;
+    onOpen(listener: (request: { kind: 'url'; url: string } | { kind: 'file'; file: PaneFileHandle }) => void): () => void;
     readonly dialog: PaneDialogApi;
+    /** Reads and writes files the user picked with pane.dialog. Needs the "files" permission. Desktop only. */
+    readonly fs: PaneFsApi;
     readonly menu: PaneMenuApi;
-    readonly shell: { showItemInFolder(fullPath: string): Promise<boolean> };
+    readonly shell: { showItemInFolder(file: PaneFileHandle): Promise<boolean> };
     /** A system notification. Needs "notifications" in pane.json's permissions. Returns false where unsupported. */
     notify(options: { title: string; body?: string; silent?: boolean; id?: string }): Promise<boolean>;
     /** Small JSON settings kept by Pane for this app (up to 1 MB). */
