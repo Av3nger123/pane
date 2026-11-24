@@ -16,7 +16,7 @@ declare global {
 
   interface PaneMenuItem {
     label?: string;
-    /** Reported in 'pane:menu' events and returned by pane.menu.popup. Required unless the item has `items`. */
+    /** Given to pane.menu.onClick when the item is chosen, and returned by pane.menu.popup. Required unless the item has `items`. */
     id?: string;
     /** e.g. "CmdOrCtrl+N", "CmdOrCtrl+Shift+E", "F5" */
     shortcut?: string;
@@ -47,7 +47,7 @@ declare global {
     open(options?: { title?: string; filters?: PaneFileFilter[]; multiple?: boolean }): Promise<PaneFileHandle[] | null>;
     /** The file to save to, or null if cancelled. Write it with pane.fs.write. Needs the "files" permission. Desktop only. */
     save(options?: { title?: string; defaultName?: string; filters?: PaneFileFilter[] }): Promise<PaneFileHandle | null>;
-    /** The index of the button pressed. */
+    /** The index of the button pressed. `defaultId` and `cancelId` must be button numbers (anything else is refused). */
     message(options: { message: string; detail?: string; type?: 'none' | 'info' | 'warning' | 'error' | 'question'; buttons?: string[]; defaultId?: number; cancelId?: number; title?: string }): Promise<number>;
     /** true if the user pressed the OK button. */
     confirm(message: string, options?: { detail?: string; okLabel?: string; cancelLabel?: string; type?: 'none' | 'info' | 'warning' | 'error' | 'question' }): Promise<boolean>;
@@ -65,7 +65,9 @@ declare global {
     /** Sets the app's menus. Items in "File", "Edit", "View", "Window" or "Help" merge into Pane's standard menus. */
     set(menus: Array<{ label: string; items: PaneMenuItem[] }>): Promise<boolean>;
     /** Shows a context menu at the pointer (or at x, y). Resolves to the clicked item's id, or null. */
-    popup(items: PaneMenuItem[], at?: { x?: number; y?: number }): Promise<string | null>;
+    popup(items: PaneMenuItem[], at?: { x: number; y: number }): Promise<string | null>;
+    /** Called with the id of an item of pane.menu.set when it is chosen, in the window that is in front. Returns a function that stops listening. */
+    onClick(listener: (id: string) => void): () => void;
   }
 
   type PaneJson = string | number | boolean | null | PaneJson[] | { [key: string]: PaneJson };
@@ -124,6 +126,10 @@ declare global {
     open(page: string, options?: PaneWindowOptions): Promise<number>;
     /** Closes this window. Closing the main window quits the app. */
     close(): Promise<boolean>;
+    /** Minimizes this window. Desktop only. */
+    minimize(): Promise<boolean>;
+    /** Zooms this window to fill the screen, or back to its size. Desktop only. */
+    toggleMaximize(): Promise<boolean>;
   }
 
   interface PaneBridge {
@@ -137,12 +143,17 @@ declare global {
      * Treat URLs and file contents as untrusted input. Returns a function that stops listening.
      */
     onOpen(listener: (request: { kind: 'url'; url: string } | { kind: 'file'; file: PaneFileHandle }) => void): () => void;
+    /**
+     * Files dropped on the window (needs "files"; the first drop asks the user). The listener
+     * gets handles for pane.fs. The page also gets the browser's own drop event.
+     */
+    onDrop(listener: (files: PaneFileHandle[]) => void): () => void;
     readonly dialog: PaneDialogApi;
     /** Reads and writes files the user picked with pane.dialog. Needs the "files" permission. Desktop only. */
     readonly fs: PaneFsApi;
     readonly menu: PaneMenuApi;
     readonly shell: { showItemInFolder(file: PaneFileHandle): Promise<boolean> };
-    /** A system notification. Needs "notifications" in pane.json's permissions. Returns false where unsupported. */
+    /** A system notification. Needs "notifications" in pane.json's permissions (the first one asks the user). Resolves to false if the system will not show it. Fails outside an installed app's launcher. */
     notify(options: { title: string; body?: string; silent?: boolean; id?: string }): Promise<boolean>;
     /** Small JSON settings kept by Pane for this app (up to 1 MB). */
     readonly store: PaneStoreApi;

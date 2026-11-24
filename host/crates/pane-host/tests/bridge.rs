@@ -478,3 +478,173 @@ fn oversize_and_unparsable_calls_are_rejected_with_their_id() {
     assert_eq!(parse_call(r#"{"method":"x","id":5, bad"#).unwrap_err().0, None);
     assert_eq!(parse_call(r#"{"id":99999999999999999999, bad"#).unwrap_err().0, None);
 }
+
+// ---- Task 9 carry-ins and the desktop tier's checks ----
+
+#[test]
+fn dialog_default_and_cancel_ids_are_checked_not_coerced() {
+    use pane_host::bridge::dialog::parse_message;
+    let spec = |opts: Value| parse_message(&[opts]);
+    let ok = spec(json!({"message": "m", "buttons": ["A", "B", "C"], "defaultId": 1, "cancelId": 2})).unwrap();
+    assert_eq!((ok.default_id, ok.cancel_id), (1, 2));
+    let defaults = spec(json!({"message": "m", "buttons": ["A", "B", "C"]})).unwrap();
+    assert_eq!((defaults.default_id, defaults.cancel_id), (0, 2));
+    let with_null = spec(json!({"message": "m", "defaultId": null, "cancelId": null})).unwrap();
+    assert_eq!((with_null.default_id, with_null.cancel_id), (0, 0));
+    for bad in [json!(3), json!(-1), json!(1.5), json!("1"), json!(true), json!([0])] {
+        for field in ["defaultId", "cancelId"] {
+            let mut opts = json!({"message": "m", "buttons": ["A", "B", "C"]});
+            opts[field] = bad.clone();
+            let e = spec(opts).unwrap_err();
+            assert_eq!((field, &bad, e.code), (field, &bad, "invalid"));
+            assert!(e.message.contains(field), "{}", e.message);
+        }
+    }
+}
+
+#[test]
+fn call_ids_may_be_any_number_below_2_pow_53() {
+    // The page starts each document at a random id, so a reply meant for the page before a
+    // reload does not settle a call of the page after it.
+    let big = (1u64 << 53) - 1;
+    let c = parse_call(&format!(r#"{{"id":{big},"method":"store.keys","args":[]}}"#)).unwrap();
+    assert_eq!(c.id, big);
+    assert_eq!(reply_script(big, &Ok(json!(true))), format!("window.__pane.resolve({big},true)"));
+    assert!(parse_call(&format!(r#"{{"id":{},"method":"store.keys"}}"#, big + 1)).is_err());
+}
+
+#[test]
+fn only_a_write_may_be_larger_than_4_mb() {
+    let pad = "a".repeat(5 * 1024 * 1024);
+    let write = format!(r#"{{"id":5,"method":"fs.write","args":[{{"handle":"x"}},"{pad}"]}}"#);
+    assert_eq!(parse_call(&write).unwrap().method, "fs.write");
+    // The method is read from the front; a message that says otherwise is refused after parsing.
+    let sneaky = format!(r#"{{"id":6,"method":"fs.write","method":"store.set","args":["k","{pad}"]}}"#);
+    let (id, e) = parse_call(&sneaky).unwrap_err();
+    assert_eq!(id, Some(6));
+    assert!(e.message.contains("too large"));
+    let other = format!(r#"{{"id":7,"method":"store.set","args":["k","{pad}"]}}"#);
+    assert_eq!(parse_call(&other).unwrap_err().0, Some(7));
+    let huge = format!(r#"{{"id":8,"method":"fs.write","args":["{}"]}}"#, "a".repeat(141 * 1024 * 1024));
+    assert_eq!(parse_call(&huge).unwrap_err().0, Some(8));
+}
+
+#[test]
+fn menus_are_checked() {
+    use pane_host::bridge::menus::{check_shortcut, parse_items, parse_menus, MenuNode};
+    let menus = parse_menus(&json!([
+        {"label": "File", "items": [
+            {"label": "New", "id": "new", "shortcut": "CmdOrCtrl+N"},
+            {"type": "separator"},
+            {"label": "Export", "items": [{"label": "PDF", "id": "pdf", "enabled": false}, {"label": "Wrap", "id": "wrap", "checked": true}]}
+        ]},
+        {"label": "Tools", "items": []}
+    ]))
+    .unwrap();
+    assert_eq!(menus.len(), 2);
+    assert!(matches!(menus[0].items[1], MenuNode::Separator));
+    for bad in [
+        json!({"label": "x"}),
+        json!([{"label": "File"}]),
+        json!([{"label": "File", "items": [{"label": "No id"}]}]),
+        json!([{"label": "File", "items": [{"label": "A", "id": ""}]}]),
+        json!([{"label": "File", "items": [{"label": "A", "id": "a", "shortcut": "Hyper+Q"}]}]),
+        json!([{"label": "File", "items": [{"label": "A", "id": "a", "enabled": "no"}]}]),
+        json!([{"label": " ", "items": []}]),
+        json!([{"type": "separator"}]),
+        json!([{"label": "File", "items": "x"}]),
+    ] {
+        assert_eq!(parse_menus(&bad).unwrap_err().code, "invalid", "{bad}");
+    }
+    // Depth and count caps.
+    let mut deep = json!([{"label": "L", "id": "x"}]);
+    for _ in 0..5 {
+        deep = json!([{"label": "S", "items": deep}]);
+    }
+    assert_eq!(parse_items(&deep, "The menu").unwrap_err().code, "invalid");
+    let many: Vec<Value> = (0..301).map(|i| json!({"label": "i", "id": format!("i{i}")})).collect();
+    assert_eq!(parse_items(&json!(many), "The menu").unwrap_err().code, "invalid");
+    for ok in ["CmdOrCtrl+Shift+E", "F5", "Alt+F4", "CmdOrCtrl++", "Ctrl+,", "Shift+Up"] {
+        check_shortcut(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in ["", "Ctrl+", "Ctrl+Ab", "F0", "F25", "Banana+A"] {
+        assert!(check_shortcut(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn menu_and_window_calls_reach_the_ui_after_their_checks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Spy {
+        sets: AtomicUsize,
+        popups: Mutex<Vec<Option<(f64, f64)>>>,
+        window_calls: AtomicUsize,
+    }
+    impl Ui for Spy {
+        fn open_window(&self, _: OpenWindow) -> BridgeResult {
+            Ok(json!(2))
+        }
+        fn close_window(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn open_external(&self, _: &str) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn message(&self, _: MessageSpec) -> Result<usize, BridgeError> {
+            Ok(0)
+        }
+        fn emit(&self, _: &str, _: Value) {}
+        fn restart(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn set_menus(&self, _: Vec<pane_host::bridge::AppMenu>) -> Result<(), BridgeError> {
+            self.sets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn popup_menu(&self, _: Vec<pane_host::bridge::MenuNode>, at: Option<(f64, f64)>) -> Result<Option<String>, BridgeError> {
+            self.popups.lock().unwrap().push(at);
+            Ok(Some("chosen".into()))
+        }
+        fn minimize(&self) -> Result<(), BridgeError> {
+            self.window_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn toggle_maximize(&self) -> Result<(), BridgeError> {
+            self.window_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let spy = Arc::new(Spy::default());
+    let app = ctx("a", dir.path()).with_ui(spy.clone());
+    assert_eq!(run(&app, "menu.set", json!([[{"label": "File", "items": [{"label": "New", "id": "new"}]}]])).unwrap(), json!(true));
+    assert_eq!(run(&app, "menu.set", json!([[{"label": "File"}]])).unwrap_err().code, "invalid");
+    assert_eq!(spy.sets.load(Ordering::SeqCst), 1);
+    assert_eq!(run(&app, "menu.popup", json!([[{"label": "A", "id": "a"}], {"x": 10, "y": 20.5}])).unwrap(), json!("chosen"));
+    assert_eq!(run(&app, "menu.popup", json!([[{"label": "A", "id": "a"}]])).unwrap(), json!("chosen"));
+    assert_eq!(*spy.popups.lock().unwrap(), vec![Some((10.0, 20.5)), None]);
+    assert_eq!(run(&app, "menu.popup", json!([[{"label": "A", "id": "a"}], {"x": 1}])).unwrap_err().code, "invalid");
+    assert_eq!(run(&app, "menu.popup", json!([[{"label": "A", "id": "a"}], {"x": "1", "y": 2}])).unwrap_err().code, "invalid");
+    assert_eq!(run(&app, "window.minimize", json!([])).unwrap(), json!(true));
+    assert_eq!(run(&app, "window.toggleMaximize", json!([])).unwrap(), json!(true));
+    assert_eq!(run(&app, "window.minimize", json!([1])).unwrap_err().code, "invalid");
+    assert_eq!(spy.window_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn notify_is_checked_after_the_permission() {
+    use pane_host::bridge::notify::parse;
+    let n = parse(&[json!({"title": "Hi", "body": "there", "silent": true, "id": "n1"})]).unwrap();
+    assert_eq!((n.title.as_str(), n.body.as_str(), n.silent, n.id.as_deref()), ("Hi", "there", true, Some("n1")));
+    for bad in [json!({}), json!({"title": ""}), json!({"title": 5}), json!({"title": "x", "silent": "yes"}), json!({"title": "x".repeat(201)}), json!("Hi")] {
+        assert_eq!(parse(std::slice::from_ref(&bad)).unwrap_err().code, "invalid", "{bad}");
+    }
+    // Declared and allowed, but this Ui cannot show one.
+    let dir = tempfile::tempdir().unwrap();
+    let m = parse_manifest(r#"{"id":"n","name":"N","version":"1.0.0","publisher":{"name":"Acme","domain":"acme.example"},"permissions":["notifications"]}"#).unwrap();
+    std::fs::create_dir_all(dir.path().join("n")).unwrap();
+    std::fs::write(dir.path().join("n").join("permissions.json"), r#"{"notifications": true}"#).unwrap();
+    let app = AppContext::new(m, app_key("acme.example", "n"), dir.path().join("n"));
+    assert_eq!(run(&app, "notify", json!([{"title": "Hi"}])).unwrap_err().code, "failed");
+}

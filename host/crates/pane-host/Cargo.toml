@@ -20,14 +20,17 @@ base64 = "0.22"
 url = "2"
 tao = "0.37"
 wry = "0.57"
+getrandom = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSError", "NSDictionary", "NSArray", "NSObject", "NSURLAuthenticationChallenge", "NSURLProtectionSpace", "NSURLCredential", "block2"] }
-objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSApplication", "NSResponder", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSURL", "NSError", "NSDictionary", "NSArray", "NSObject", "NSURLAuthenticationChallenge", "NSURLProtectionSpace", "NSURLCredential", "NSBundle", "NSPathUtilities", "NSError", "block2"] }
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSApplication", "NSResponder", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSRunningApplication", "NSMenu", "NSMenuItem", "NSTextField"] }
 security-framework = "3"
-objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKContentWorld", "WKFrameInfo", "WKNavigationDelegate", "block2"] }
+muda = { version = "0.20", default-features = false }
+objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationSettings", "block2"] }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKUIDelegate", "WKContentWorld", "WKFrameInfo", "WKNavigationDelegate", "block2"] }
 
 [dev-dependencies]
 tempfile = "3"

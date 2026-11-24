@@ -10,5 +10,9 @@ pub mod error_page;
 pub mod app_window;
 #[cfg(target_os = "macos")]
 pub mod host_ui;
+#[cfg(target_os = "macos")]
+pub mod media_capture;
+#[cfg(target_os = "macos")]
+pub mod menu_bar;
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub mod test_hooks;

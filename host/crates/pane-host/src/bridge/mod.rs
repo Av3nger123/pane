@@ -12,12 +12,19 @@
 pub mod app;
 pub mod dialog;
 pub mod external;
+pub mod fs_handles;
+pub mod menus;
+pub mod notify;
+pub mod permissions;
 pub mod secrets;
+pub mod shell;
 pub mod store;
+#[cfg(debug_assertions)]
+pub mod test_answers;
 pub mod updates;
 pub mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -28,7 +35,11 @@ use pane_core::store::Store;
 use serde_json::{json, Value};
 
 pub use app::PANE_VERSION;
-pub use dialog::MessageSpec;
+pub use dialog::{FileFilter, MessageSpec, OpenSpec, SaveSpec};
+pub use fs_handles::{FileHandles, FileRef};
+pub use menus::{AppMenu, MenuItem, MenuNode};
+pub use notify::Notification;
+pub use permissions::{require, Permission, PermissionGate};
 pub use window::OpenWindow;
 
 /// Why a call failed. `code` is `"permission"`, `"invalid"` or `"failed"`; `message` is for
@@ -81,6 +92,48 @@ pub trait Ui: Send + Sync {
     fn emit(&self, name: &str, payload: Value);
     /// Quits and starts the app again (so a downloaded update is installed at launch).
     fn restart(&self) -> Result<(), BridgeError>;
+
+    // The desktop tier. A `Ui` without these says so.
+
+    /// Asks whether `app_name` may use `perm` (a native alert naming the app).
+    fn ask_permission(&self, _app_name: &str, _perm: Permission) -> Result<bool, BridgeError> {
+        Err(no_window())
+    }
+    /// The open panel. `None` when the person cancelled.
+    fn pick_files(&self, _spec: OpenSpec) -> Result<Option<Vec<PathBuf>>, BridgeError> {
+        Err(no_window())
+    }
+    /// The save panel. `None` when the person cancelled.
+    fn pick_save(&self, _spec: SaveSpec) -> Result<Option<PathBuf>, BridgeError> {
+        Err(no_window())
+    }
+    /// Sets the app's own menus (merged into the standard ones).
+    fn set_menus(&self, _menus: Vec<AppMenu>) -> Result<(), BridgeError> {
+        Err(no_window())
+    }
+    /// Shows a context menu; the id of the clicked item, or `None`. `at` is in the page's
+    /// coordinates (CSS pixels from the top left).
+    fn popup_menu(&self, _items: Vec<MenuNode>, _at: Option<(f64, f64)>) -> Result<Option<String>, BridgeError> {
+        Err(no_window())
+    }
+    /// Shows a file in Finder.
+    fn reveal(&self, _path: &Path) -> Result<(), BridgeError> {
+        Err(no_window())
+    }
+    fn minimize(&self) -> Result<(), BridgeError> {
+        Err(no_window())
+    }
+    fn toggle_maximize(&self) -> Result<(), BridgeError> {
+        Err(no_window())
+    }
+    /// A system notification; `false` where they cannot be shown.
+    fn notify(&self, _n: &Notification) -> Result<bool, BridgeError> {
+        Err(BridgeError::failed("Notifications are not available here."))
+    }
+}
+
+fn no_window() -> BridgeError {
+    BridgeError::failed("There is no window to do this from.")
 }
 
 /// The `Ui` of a context that has no window (tests that do not need one).
@@ -117,11 +170,15 @@ pub struct AppContext {
     /// Running under `pane dev`.
     pub dev: bool,
     pub ui: Arc<dyn Ui>,
+    /// One prompt at a time per app, shared by the app's windows.
+    pub gate: Arc<PermissionGate>,
+    /// The files this app's person picked (dialogs, drops), by handle.
+    pub handles: Arc<FileHandles>,
 }
 
 impl AppContext {
     pub fn new(manifest: Manifest, app_key: impl Into<String>, data_dir: impl Into<PathBuf>) -> AppContext {
-        AppContext { manifest, app_key: app_key.into(), data_dir: data_dir.into(), store: None, dev: false, ui: Arc::new(NoUi) }
+        AppContext { manifest, app_key: app_key.into(), data_dir: data_dir.into(), store: None, dev: false, ui: Arc::new(NoUi), gate: Arc::default(), handles: Arc::default() }
     }
 
     pub fn with_store(mut self, store: Store) -> AppContext {
@@ -207,6 +264,18 @@ pub fn dispatch(app: &AppContext, call: Call) -> BridgeResult {
         "updates.restartToUpdate" => updates::restart_to_update(app, a),
         "dialog.confirm" => dialog::confirm(app, a),
         "dialog.message" => dialog::message(app, a),
+        "dialog.open" => dialog::open(app, a),
+        "dialog.save" => dialog::save(app, a),
+        "fs.read" => fs_handles::read(app, a),
+        "fs.write" => fs_handles::write(app, a),
+        "shell.showItemInFolder" => shell::show_item_in_folder(app, a),
+        "menu.set" => menus::set(app, a),
+        "menu.popup" => menus::popup(app, a),
+        "notify" => notify::notify(app, a),
+        "window.minimize" => window::minimize(app, a),
+        "window.toggleMaximize" => window::toggle_maximize(app, a),
+        // Used by the page's own wrappers (geolocation): asks for consent, answers true.
+        "permission.require" => permissions::require_call(app, a),
         other => Err(BridgeError::invalid(format!("Unknown method \"{}\".", other.chars().take(100).collect::<String>()))),
     }
 }
@@ -215,6 +284,8 @@ pub fn dispatch(app: &AppContext, call: Call) -> BridgeResult {
 
 /// Largest message the host reads from a page.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// `fs.write` may carry up to 100 MB of data (as base64 text, a third more).
+pub const MAX_WRITE_MESSAGE_BYTES: usize = 140 * 1024 * 1024;
 /// Ids stay below 2^53, so they survive a round trip through JavaScript numbers.
 const MAX_ID: u64 = (1 << 53) - 1;
 
@@ -233,8 +304,11 @@ pub fn parse_call(body: &str) -> Result<Call, (Option<u64>, BridgeError)> {
     // (serde_json stops at 128 levels of nesting) can still be answered: the call's promise
     // must settle, not hang.
     let unparsable = |why: &str| (leading_id(body), BridgeError::invalid(why));
-    if body.len() > MAX_MESSAGE_BYTES {
-        return Err(unparsable("The message is too large (over 4 MB)."));
+    let too_large = || unparsable("The message is too large (over 4 MB).");
+    // Only a write is let through beyond 4 MB, and that is checked again once the method is known.
+    let is_write = body.as_bytes().iter().take(120).copied().collect::<Vec<u8>>().windows(18).any(|w| w == b"\"method\":\"fs.write");
+    if body.len() > if is_write { MAX_WRITE_MESSAGE_BYTES } else { MAX_MESSAGE_BYTES } {
+        return Err(too_large());
     }
     let v: Value = serde_json::from_str(body)
         .map_err(|_| unparsable("The message could not be read: it is not JSON, or its values are nested more than 128 levels deep."))?;
@@ -249,6 +323,9 @@ pub fn parse_call(body: &str) -> Result<Call, (Option<u64>, BridgeError)> {
         Some(Value::String(s)) if s.len() <= 100 => s,
         _ => return Err((Some(id), BridgeError::invalid("The message has no method."))),
     };
+    if body.len() > MAX_MESSAGE_BYTES && method != "fs.write" {
+        return Err((Some(id), BridgeError::invalid("The message is too large (over 4 MB).")));
+    }
     let args = match m.remove("args") {
         Some(Value::Array(a)) => a,
         None => Vec::new(),
@@ -310,6 +387,11 @@ impl Default for Runner {
 impl Runner {
     pub fn new() -> Runner {
         Runner { store_lane: lane(), secrets_lane: lane(), busy: Arc::new(AtomicUsize::new(0)) }
+    }
+
+    /// Calls started and not yet answered.
+    pub fn in_flight(&self) -> usize {
+        self.busy.load(Ordering::SeqCst)
     }
 
     /// Runs `dispatch` and hands the result to `done` (on the worker thread).

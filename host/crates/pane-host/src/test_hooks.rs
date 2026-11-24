@@ -9,7 +9,13 @@
 //!   Either request may carry `"window": <number>` (1 is the main window). `{"windowCount":
 //!   true}` answers how many windows are open. `{"sheet": true}` says whether the window has a
 //!   native alert open, and `{"sheet": <n>}` ends it as if button `n` was pressed.
-//! - `PANE_HOST_TEST_DIALOGS='{"message": <button index>}'`: native alerts answer at once.
+//!   More requests: `{"inFlight": true}` (bridge calls not yet answered), `{"menuDump": true}`
+//!   (the main menu's titles), `{"menuPerform": ["Menu", "Item"]}` (clicks that item) and
+//!   `{"drop": ["/path"], "window": n}` (as if the files were dropped on that window).
+//! - `PANE_HOST_TEST_DEV=1`: runs the app as a dev app, so that
+//! - `PANE_HOST_TEST_DIALOGS='{"message": 0, "open": [...], "save": "...", "permission": true}'`
+//!   answers dialogs and permission prompts at once (see `bridge::test_answers`; it applies to
+//!   dev apps only, as `PANE_TEST_DIALOGS` does in today's runtime).
 //! - `PANE_HOST_TEST_OPEN_LOG=<file>`: links that would open in the default browser are
 //!   appended to the file instead.
 //! - `PANE_HOST_TEST_CA=<pem>`: server certificates issued by this CA are trusted, for the
@@ -44,6 +50,16 @@ pub enum TestCmd {
     /// `{"sheet": true}` answers whether the window has a native alert open;
     /// `{"sheet": <n>}` ends it as if button `n` was pressed.
     Sheet(Option<usize>),
+    /// The texts on the native sheet (message, buttons).
+    SheetText,
+    /// How many bridge calls are started and not answered yet.
+    InFlight,
+    /// The main menu as nested titles.
+    MenuDump,
+    /// Clicks the menu item at this path of titles.
+    MenuPerform(Vec<String>),
+    /// Behaves as if these files were dropped on the window (`"window": n`).
+    Drop(Vec<std::path::PathBuf>),
 }
 
 pub struct TestRequest {
@@ -54,13 +70,13 @@ pub struct TestRequest {
     pub reply: Sender<String>,
 }
 
-// ---- dialog answers ----
+// ---- dev app ----
 
-/// `PANE_HOST_TEST_DIALOGS='{"message":0}'`: the button index native alerts answer with,
-/// instead of showing them (as `PANE_TEST_DIALOGS` does in today's runtime).
-pub fn dialog_answer() -> Option<usize> {
-    let raw = std::env::var("PANE_HOST_TEST_DIALOGS").ok()?;
-    serde_json::from_str::<serde_json::Value>(&raw).ok()?.get("message")?.as_u64().map(|n| n as usize)
+/// `PANE_HOST_TEST_DEV=1`: runs the app as a dev app (`pane.app.dev` is true), which is when
+/// `PANE_HOST_TEST_DIALOGS` (see `bridge::test_answers`) answers dialogs and prompts. Until
+/// Task 12 adds `pane dev`, this is the only way a test gets a dev app.
+pub fn force_dev() -> bool {
+    std::env::var_os("PANE_HOST_TEST_DEV").is_some()
 }
 
 // ---- open log ----
@@ -108,12 +124,22 @@ fn serve_client(stream: UnixStream, proxy: EventLoopProxy<HostEvent>) {
                     Some(TestCmd::Eval(js.to_string()))
                 } else if v.get("webContentPid").is_some() {
                     Some(TestCmd::WebContentPid)
+                } else if v.get("sheetText").is_some() {
+                    Some(TestCmd::SheetText)
                 } else if let Some(sheet) = v.get("sheet") {
                     Some(TestCmd::Sheet(sheet.as_u64().map(|n| n as usize)))
                 } else if v.get("windowCount").is_some() {
                     Some(TestCmd::WindowCount)
+                } else if v.get("inFlight").is_some() {
+                    Some(TestCmd::InFlight)
+                } else if v.get("menuDump").is_some() {
+                    Some(TestCmd::MenuDump)
+                } else if let Some(path) = v.get("menuPerform").and_then(|p| p.as_array()) {
+                    Some(TestCmd::MenuPerform(path.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()))
                 } else {
-                    None
+                    v.get("drop").and_then(|p| p.as_array()).map(|paths| {
+                        TestCmd::Drop(paths.iter().filter_map(|t| t.as_str().map(std::path::PathBuf::from)).collect())
+                    })
                 };
                 match cmd {
                     Some(cmd) => {
@@ -140,7 +166,7 @@ pub fn handle(webview: &WebView, req: TestRequest) {
     let wk = webview.webview();
     match req.cmd {
         TestCmd::Eval(js) => eval(&wk, &js, req.reply),
-        TestCmd::WindowCount => unreachable!("answered by the event loop"),
+        TestCmd::WindowCount | TestCmd::InFlight | TestCmd::MenuDump | TestCmd::MenuPerform(_) | TestCmd::Drop(_) => unreachable!("answered by the event loop"),
         TestCmd::Sheet(end) => {
             let window = wk.window();
             let sheet = window.as_ref().and_then(|w| w.attachedSheet());
@@ -149,11 +175,43 @@ pub fn handle(webview: &WebView, req: TestRequest) {
             }
             let _ = req.reply.send(serde_json::json!({ "value": sheet.is_some() }).to_string());
         }
+        TestCmd::SheetText => {
+            let texts = wk.window().and_then(|w| w.attachedSheet()).map(|sheet| {
+                let mut out = Vec::new();
+                if let Some(view) = sheet.contentView() {
+                    collect_texts(&view, &mut out);
+                }
+                out
+            });
+            let _ = req.reply.send(serde_json::json!({ "value": texts }).to_string());
+        }
         TestCmd::WebContentPid => {
             // Private, debug-only: there is no public way to find the WebContent process.
             let pid: i32 = unsafe { msg_send![&**wk, _webProcessIdentifier] };
             let _ = req.reply.send(serde_json::json!({ "value": pid }).to_string());
         }
+    }
+}
+
+/// The strings of the labels and buttons below `view`.
+fn collect_texts(view: &objc2_app_kit::NSView, out: &mut Vec<String>) {
+    let obj: &AnyObject = view;
+    unsafe {
+        let class_name = obj.class().name().to_string_lossy().into_owned();
+        let can = |name: &str| -> bool {
+            let sel = objc2::runtime::Sel::register(&std::ffi::CString::new(name).unwrap());
+            obj.class().instance_method(sel).is_some()
+        };
+        if class_name.contains("TextField") && can("stringValue") {
+            let s: Retained<NSString> = msg_send![obj, stringValue];
+            out.push(s.to_string());
+        } else if class_name.contains("Button") && can("title") && can("keyEquivalent") {
+            let s: Retained<NSString> = msg_send![obj, title];
+            out.push(format!("[{s}]"));
+        }
+    }
+    for sub in view.subviews().iter() {
+        collect_texts(&sub, out);
     }
 }
 

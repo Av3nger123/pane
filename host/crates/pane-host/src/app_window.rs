@@ -2,8 +2,9 @@
 //! `pane-app://<app-key>` origin, with its own data store, the pinned CSP, links to other
 //! origins sent to the default browser, and an error page if the page's process ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use pane_core::manifest::WindowSpec;
@@ -15,14 +16,16 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWi
 use tao::platform::macos::WindowBuilderExtMacOS;
 use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use wry::http::{Request, Response};
-use wry::{NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin};
+use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin};
 
 use crate::bridge::window::{save_bounds, saved_bounds, Bounds};
-use crate::bridge::{self, AppContext, Runner};
+use crate::bridge::permissions::{require, Permission};
+use crate::bridge::{self, AppContext, BridgeError, MessageSpec, OpenSpec, Runner, SaveSpec};
 use crate::csp::csp;
 use crate::error_page::error_page;
 use crate::isolation::data_store_id;
 use crate::host_ui::{self, ProxyUi, UiRequest};
+use crate::menu_bar::{self, MenuBar};
 use crate::navigation::{decide, Nav};
 use crate::protocol::{not_found, respond};
 
@@ -40,9 +43,39 @@ pub enum HostEvent {
     Ui(WindowId, UiRequest),
     /// A native alert was answered or dismissed.
     SheetClosed(WindowId),
+    /// A click on one of the app's menu items (the page's own id, not the namespaced one).
+    MenuClick(String),
+    /// Develop > Reload.
+    ReloadFront,
+    /// Something to run on the main thread (the answer to a webview's permission request).
+    Main(MainJob),
     #[cfg(debug_assertions)]
     Test(crate::test_hooks::TestRequest),
 }
+
+/// A closure for the event loop to run.
+pub struct MainJob(pub Box<dyn FnOnce() + Send>);
+
+/// A native sheet waiting to be shown on a window.
+enum SheetJob {
+    Alert(MessageSpec, Sender<Result<usize, BridgeError>>),
+    Open(OpenSpec, Sender<Result<Option<Vec<PathBuf>>, BridgeError>>),
+    Save(SaveSpec, Sender<Result<Option<PathBuf>, BridgeError>>),
+}
+
+impl SheetJob {
+    /// Tells whoever waits that the sheet will not come.
+    fn refuse(self, e: BridgeError) {
+        match self {
+            SheetJob::Alert(_, tx) => drop(tx.send(Err(e))),
+            SheetJob::Open(_, tx) => drop(tx.send(Err(e))),
+            SheetJob::Save(_, tx) => drop(tx.send(Err(e))),
+        }
+    }
+}
+
+/// At most this many consent prompts wait behind an open sheet.
+const MAX_WAITING_PROMPTS: usize = 16;
 
 /// Space the window controls take when the title bar is hidden, as today's runtime
 /// (`src/runtime/windows.js`): traffic lights at 16,16; pages read `--pane-safe-*`.
@@ -117,6 +150,9 @@ pub struct AppWindow {
     start_url: String,
     spec: WindowSpec,
     safe: SafeArea,
+    /// The app's bridge context for this window (its `Ui` is this window's).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // read by the debug-only drop hook
+    bridge: AppContext,
 }
 
 impl AppWindow {
@@ -204,6 +240,9 @@ pub fn open_app_window(
     let ipc_key = key.clone();
     let ipc_runner = runner.clone();
     let ipc_proxy = proxy.clone();
+    let window_bridge = bridge.clone();
+    let drop_app = bridge.clone();
+    let drop_proxy = proxy.clone();
     let mut wv = WebViewBuilder::new()
         .with_custom_protocol(SCHEME.into(), move |_id, req| {
             let uri = req.uri();
@@ -238,6 +277,14 @@ pub fn open_app_window(
                 Err((Some(id), e)) => reply(id, Err(e), &ipc_proxy),
                 Err((None, _)) => {}
             }
+        })
+        .with_drag_drop_handler(move |event| {
+            // Files dropped on the window become handles (and `pane:drop`) for this window only.
+            // The page still gets the browser's own drop event.
+            if let DragDropEvent::Drop { paths, .. } = event {
+                deliver_drop(drop_app.clone(), drop_proxy.clone(), window_id, paths);
+            }
+            false
         })
         .with_navigation_handler(move |url| match decide(&url, &nav_key) {
             Nav::Allow => true,
@@ -274,8 +321,26 @@ pub fn open_app_window(
 
     #[cfg(debug_assertions)]
     crate::test_hooks::trust_test_ca(&webview);
+    crate::media_capture::install(&webview, window_bridge.clone(), proxy.clone());
 
-    Ok(AppWindow { window, webview, name: app.manifest.name.clone(), start_url, spec: opts.clone(), safe })
+    Ok(AppWindow { window, webview, name: app.manifest.name.clone(), start_url, spec: opts.clone(), safe, bridge: window_bridge })
+}
+
+/// Turns dropped files into handles and sends `pane:drop` to the window that got them. Only
+/// for apps that declare "files"; the first drop asks for the person's yes, like the dialogs.
+pub fn deliver_drop(app: AppContext, proxy: EventLoopProxy<HostEvent>, window: WindowId, paths: Vec<PathBuf>) {
+    if !app.manifest.permissions.contains(&Permission::Files) || paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        if require(&app, Permission::Files).is_err() {
+            return;
+        }
+        let files: Vec<serde_json::Value> = paths.into_iter().take(100).filter_map(|p| app.handles.grant(p).ok()).map(|f| f.to_json()).collect();
+        if !files.is_empty() {
+            let _ = proxy.send_event(HostEvent::Reply(window, bridge::emit_script("pane:drop", &serde_json::Value::Array(files))));
+        }
+    });
 }
 
 struct Entry {
@@ -283,8 +348,10 @@ struct Entry {
     /// The number `pane.window.open` returned (1 for the main window).
     num: u32,
     key: Option<String>,
-    /// A native alert is open on this window.
+    /// A native sheet is open on this window.
     sheet: bool,
+    /// Consent prompts waiting for it to close.
+    waiting: VecDeque<SheetJob>,
 }
 
 const MAX_WINDOWS: usize = 20;
@@ -328,13 +395,20 @@ pub fn run(id: &str) -> Result<(), String> {
     let proxy = event_loop.create_proxy();
     let spec = app.manifest.window.clone();
     let data_dir = store.home().join("data").join(id);
-    let base = AppContext::new(app.manifest.clone(), app.app_key.clone(), data_dir.clone()).with_store(store.clone());
+    // Debug builds can run an installed app as a dev app (`pane.app.dev`), which is what lets
+    // PANE_HOST_TEST_DIALOGS answer its dialogs and prompts; `pane dev` itself comes in Task 12.
+    #[cfg(debug_assertions)]
+    let dev = crate::test_hooks::force_dev();
+    #[cfg(not(debug_assertions))]
+    let dev = false;
+    let base = AppContext::new(app.manifest.clone(), app.app_key.clone(), data_dir.clone()).with_store(store.clone()).with_dev(dev);
     let runner = Arc::new(Runner::new());
     let main_url = app_url(&app.app_key, &app.manifest.start);
+    let mut menu_bar = MenuBar::install(&app.manifest.name, dev, proxy.clone());
     let win = open_app_window(&event_loop, proxy.clone(), &app, &main_url, None, &spec, &base, &runner)?;
     let main_id = win.id();
     let mut windows: HashMap<WindowId, Entry> = HashMap::new();
-    windows.insert(main_id, Entry { win, num: 1, key: None, sheet: false });
+    windows.insert(main_id, Entry { win, num: 1, key: None, sheet: false, waiting: VecDeque::new() });
     let mut next_num = 2u32;
 
     #[cfg(debug_assertions)]
@@ -380,6 +454,23 @@ pub fn run(id: &str) -> Result<(), String> {
             Event::UserEvent(HostEvent::SheetClosed(wid)) => {
                 if let Some(e) = windows.get_mut(&wid) {
                     e.sheet = false;
+                    if let Some(next) = e.waiting.pop_front() {
+                        show_sheet(e, wid, next, &proxy);
+                    }
+                }
+            }
+            Event::UserEvent(HostEvent::Main(job)) => (job.0)(),
+            Event::UserEvent(HostEvent::MenuClick(id)) => {
+                // The window in front, or the main one.
+                let front = windows.iter().find(|(_, e)| e.win.window.is_focused()).map(|(w, _)| *w).unwrap_or(main_id);
+                if let Some(e) = windows.get(&front) {
+                    let _ = e.win.webview.evaluate_script(&bridge::emit_script("pane:menu", &serde_json::json!({ "id": id })));
+                }
+            }
+            Event::UserEvent(HostEvent::ReloadFront) => {
+                let front = windows.iter().find(|(_, e)| e.win.window.is_focused()).map(|(w, _)| *w).unwrap_or(main_id);
+                if let Some(e) = windows.get(&front) {
+                    let _ = e.win.webview.reload();
                 }
             }
             Event::UserEvent(HostEvent::Ui(wid, req)) => match req {
@@ -399,27 +490,36 @@ pub fn run(id: &str) -> Result<(), String> {
                     }
                     let _ = tx.send(result);
                 }
-                UiRequest::Message(spec, tx) => {
-                    #[cfg(debug_assertions)]
-                    if let Some(answer) = crate::test_hooks::dialog_answer() {
-                        let _ = tx.send(Ok(answer.min(spec.buttons.len().saturating_sub(1))));
-                        return;
+                UiRequest::Message(spec, tx) => open_sheet(&mut windows, wid, SheetJob::Alert(spec, tx), false, &proxy),
+                UiRequest::Permission(name, perm, tx) => {
+                    open_sheet(&mut windows, wid, SheetJob::Alert(host_ui::permission_spec(&name, perm), tx), true, &proxy)
+                }
+                UiRequest::PickFiles(spec, tx) => open_sheet(&mut windows, wid, SheetJob::Open(spec, tx), false, &proxy),
+                UiRequest::PickSave(spec, tx) => open_sheet(&mut windows, wid, SheetJob::Save(spec, tx), false, &proxy),
+                UiRequest::SetMenus(menus, tx) => {
+                    let _ = tx.send(menu_bar.set(&menus));
+                }
+                UiRequest::PopupMenu(items, at, tx) => {
+                    use wry::WebViewExtMacOS;
+                    let _ = tx.send(match windows.get(&wid) {
+                        Some(e) => {
+                            let view = objc2::rc::Retained::as_ptr(&e.win.webview.webview()) as *mut std::ffi::c_void;
+                            menu_bar::popup(&items, at, view)
+                        }
+                        None => Err(BridgeError::failed("The window was closed.")),
+                    });
+                }
+                UiRequest::Reveal(path, tx) => {
+                    let _ = tx.send(host_ui::reveal(&path));
+                }
+                UiRequest::Minimize => {
+                    if let Some(e) = windows.get(&wid) {
+                        e.win.window.set_minimized(true);
                     }
-                    match windows.get_mut(&wid) {
-                        Some(e) if !e.sheet => {
-                            e.sheet = true;
-                            let proxy = proxy.clone();
-                            host_ui::show_message(&e.win.window, spec, move |answer| {
-                                let _ = tx.send(answer);
-                                let _ = proxy.send_event(HostEvent::SheetClosed(wid));
-                            });
-                        }
-                        Some(_) => {
-                            let _ = tx.send(Err(bridge::BridgeError::failed("A dialog is already open in this window.")));
-                        }
-                        None => {
-                            let _ = tx.send(Err(bridge::BridgeError::failed("The window was closed.")));
-                        }
+                }
+                UiRequest::ToggleMaximize => {
+                    if let Some(e) = windows.get(&wid) {
+                        e.win.window.set_maximized(!e.win.window.is_maximized());
                     }
                 }
                 UiRequest::OpenWindow(req, tx) => {
@@ -444,7 +544,7 @@ pub fn run(id: &str) -> Result<(), String> {
                             }
                             let num = next_num;
                             next_num += 1;
-                            windows.insert(win.id(), Entry { win, num, key: req.key.clone(), sheet: false });
+                            windows.insert(win.id(), Entry { win, num, key: req.key.clone(), sheet: false, waiting: VecDeque::new() });
                             Ok(num.into())
                         }
                         Err(e) => Err(bridge::BridgeError::failed(e)),
@@ -454,12 +554,29 @@ pub fn run(id: &str) -> Result<(), String> {
             #[cfg(debug_assertions)]
             Event::UserEvent(HostEvent::Test(req)) => {
                 use crate::test_hooks::TestCmd;
-                if matches!(req.cmd, TestCmd::WindowCount) {
-                    let _ = req.reply.send(serde_json::json!({ "value": windows.len() }).to_string());
-                } else if let Some(e) = windows.values().find(|e| e.num == req.window) {
-                    crate::test_hooks::handle(&e.win.webview, req);
-                } else {
-                    let _ = req.reply.send(serde_json::json!({ "error": "no such window" }).to_string());
+                let answer = |v: serde_json::Value| {
+                    let _ = req.reply.send(serde_json::json!({ "value": v }).to_string());
+                };
+                match &req.cmd {
+                    TestCmd::WindowCount => answer(windows.len().into()),
+                    TestCmd::InFlight => answer(runner.in_flight().into()),
+                    TestCmd::MenuDump => answer(menu_bar::dump()),
+                    TestCmd::MenuPerform(path) => answer(menu_bar::perform(path).into()),
+                    TestCmd::Drop(paths) => match windows.values().find(|e| e.num == req.window) {
+                        Some(e) => {
+                            deliver_drop(e.win.bridge.clone(), proxy.clone(), e.win.id(), paths.clone());
+                            answer(true.into());
+                        }
+                        None => {
+                            let _ = req.reply.send(serde_json::json!({ "error": "no such window" }).to_string());
+                        }
+                    },
+                    _ => match windows.values().find(|e| e.num == req.window) {
+                        Some(e) => crate::test_hooks::handle(&e.win.webview, req),
+                        None => {
+                            let _ = req.reply.send(serde_json::json!({ "error": "no such window" }).to_string());
+                        }
+                    },
                 }
             }
             Event::WindowEvent { window_id, event, .. } if windows.contains_key(&window_id) => match event {
@@ -485,17 +602,67 @@ pub fn run(id: &str) -> Result<(), String> {
     })
 }
 
+/// Starts `job` as a sheet on the window `wid` (one at a time per window). A consent prompt
+/// (`queue`) waits its turn; the others are refused while a sheet is open.
+fn open_sheet(windows: &mut HashMap<WindowId, Entry>, wid: WindowId, job: SheetJob, queue: bool, proxy: &EventLoopProxy<HostEvent>) {
+    match windows.get_mut(&wid) {
+        Some(e) if !e.sheet => show_sheet(e, wid, job, proxy),
+        Some(e) if queue && e.waiting.len() < MAX_WAITING_PROMPTS => e.waiting.push_back(job),
+        Some(_) => job.refuse(BridgeError::failed(if queue { "Too many questions are waiting. Try again in a moment." } else { "A dialog is already open in this window." })),
+        None => job.refuse(BridgeError::failed("The window was closed.")),
+    }
+}
+
+fn show_sheet(e: &mut Entry, wid: WindowId, job: SheetJob, proxy: &EventLoopProxy<HostEvent>) {
+    e.sheet = true;
+    let closed = {
+        let proxy = proxy.clone();
+        move || {
+            let _ = proxy.send_event(HostEvent::SheetClosed(wid));
+        }
+    };
+    match job {
+        SheetJob::Alert(spec, tx) => host_ui::show_message(&e.win.window, spec, move |a| {
+            // The sheet is closed first, so the next request from the worker finds it so.
+            closed();
+            let _ = tx.send(a);
+        }),
+        SheetJob::Open(spec, tx) => host_ui::show_open(&e.win.window, spec, move |a| {
+            // The sheet is closed first, so the next request from the worker finds it so.
+            closed();
+            let _ = tx.send(a);
+        }),
+        SheetJob::Save(spec, tx) => host_ui::show_save(&e.win.window, spec, move |a| {
+            // The sheet is closed first, so the next request from the worker finds it so.
+            closed();
+            let _ = tx.send(a);
+        }),
+    }
+}
+
+/// The window is going: ends its open sheet and answers the prompts waiting behind it, so
+/// no call stays waiting for an answer that cannot come.
+fn release(e: &mut Entry) {
+    host_ui::end_sheet(&e.win.window);
+    for job in e.waiting.drain(..) {
+        job.refuse(BridgeError::failed("The window was closed."));
+    }
+    crate::media_capture::remove(&e.win.webview);
+}
+
 /// Closes one window. Returns true when the app should quit (the main window closed);
 /// keyed windows remember their bounds first.
 fn close_window(windows: &mut HashMap<WindowId, Entry>, data_dir: &std::path::Path, wid: WindowId, main_id: WindowId) -> bool {
     if wid == main_id {
-        for e in windows.values() {
+        for e in windows.values_mut() {
             remember(data_dir, e);
+            release(e);
         }
         return true;
     }
-    if let Some(e) = windows.remove(&wid) {
+    if let Some(mut e) = windows.remove(&wid) {
         remember(data_dir, &e);
+        release(&mut e);
     }
     false
 }

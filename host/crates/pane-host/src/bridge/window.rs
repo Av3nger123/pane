@@ -85,6 +85,18 @@ pub fn close(app: &AppContext, args: &[Value]) -> BridgeResult {
     Ok(Value::Bool(true))
 }
 
+pub fn minimize(app: &AppContext, args: &[Value]) -> BridgeResult {
+    arity(args, 0, 0, "pane.window.minimize()")?;
+    app.ui.minimize()?;
+    Ok(Value::Bool(true))
+}
+
+pub fn toggle_maximize(app: &AppContext, args: &[Value]) -> BridgeResult {
+    arity(args, 0, 0, "pane.window.toggleMaximize()")?;
+    app.ui.toggle_maximize()?;
+    Ok(Value::Bool(true))
+}
+
 // ---- remembered bounds ----
 
 /// Position and size in logical pixels.
