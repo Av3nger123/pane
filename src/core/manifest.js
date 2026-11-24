@@ -11,12 +11,14 @@
 //   "backend": "backend/main.js",     optional Node file, runs on Pane's Node
 //   "icon": "icon.png",               optional, square PNG (512 px or more)
 //   "publisher": "Acme",              optional, shown at install next to the signing key
+//                                     (or { "name": "Acme", "domain": "acme.com" } for the Pane host)
+//   "connect": ["https://api.acme.com"],  optional, https origins the app may call (Pane host)
 //   "updates": "https://dl.example.com/hello/latest.json",
 //                                     optional, the app's update file (core/app-update.js)
 //   "window": { "width": 960, "height": 640, "minWidth": 400, "minHeight": 300,
 //               "titleBar": "default" | "hidden",
 //               "background": "#ffffff" or { "light": "#ffffff", "dark": "#1e1e1e" } },
-//   "permissions": ["notifications", "camera", "microphone", "clipboard", "geolocation"],
+//   "permissions": ["notifications", "camera", "microphone", "clipboard", "geolocation", "files"],
 //   "protocols": ["notes"],           links like notes://... open this app
 //   "fileTypes": [{ "name": "Markdown", "extensions": ["md"], "role": "editor" }],
 //   "dev":   { "command": "vite --port {port} --strictPort", "url": "http://localhost:{port}" },
@@ -36,7 +38,10 @@ const { checkProtocols, checkFileTypes } = require('./open-requests');
 const { isUpdateAddress } = require('./app-update');
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const PERMISSIONS = ['notifications', 'camera', 'microphone', 'clipboard', 'geolocation'];
+const PERMISSIONS = ['notifications', 'camera', 'microphone', 'clipboard', 'geolocation', 'files'];
+const TEXT_RE = /^[^\u0000-\u001f\u007f]{1,100}$/;
+const DOMAIN_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const ORIGIN_RE = /^https:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?$/;
 const TITLE_BARS = ['default', 'hidden'];
 const COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
@@ -136,11 +141,32 @@ function normalizeManifest(data, dir, { requireUi = true } = {}) {
     }
   }
 
+  // "publisher": text (Electron-Pane apps) or { name, domain } (Pane host apps).
   let publisher = null;
   if (data.publisher !== undefined && data.publisher !== null) {
-    if (typeof data.publisher !== 'string' || !/^[^\u0000-\u001f\u007f]{1,100}$/.test(data.publisher)) {
+    const p = data.publisher;
+    if (p && typeof p === 'object' && !Array.isArray(p)) {
+      const pubName = typeof p.name === 'string' && TEXT_RE.test(p.name);
+      const pubDomain = typeof p.domain === 'string' && DOMAIN_RE.test(p.domain) && p.domain.length <= 253;
+      if (!pubName) errors.push('"publisher.name" must be text of 1–100 characters.');
+      if (!pubDomain) errors.push('"publisher.domain" must be a lowercase domain name such as "acme.com", with no scheme, port or path.');
+      if (pubName && pubDomain) publisher = Object.freeze({ name: p.name, domain: p.domain });
+    } else if (typeof p !== 'string' || !TEXT_RE.test(p)) {
       errors.push('"publisher" must be text of 1–100 characters.');
-    } else publisher = data.publisher;
+    } else publisher = p;
+  }
+
+  // "connect": the https origins the app may talk to (the host enforces it).
+  const connect = [];
+  if (data.connect !== undefined && data.connect !== null) {
+    if (!Array.isArray(data.connect)) errors.push('"connect" must be a list of origins such as "https://api.example.com".');
+    else if (data.connect.length > 16) errors.push('"connect" can have at most 16 origins.');
+    else {
+      for (const o of data.connect) {
+        if (typeof o !== 'string' || !ORIGIN_RE.test(o)) errors.push(`"connect" entry ${JSON.stringify(o)} must be an https origin such as "https://api.example.com", with no path.`);
+        else connect.push(o);
+      }
+    }
   }
 
   let updates = null;
@@ -161,7 +187,7 @@ function normalizeManifest(data, dir, { requireUi = true } = {}) {
   return Object.freeze({
     dir, id, name, version, pane,
     description: str(data.description) || '',
-    publisher, updates,
+    publisher, connect: Object.freeze(connect), updates,
     ui, uiDir, start: start.replace(/\\/g, '/').replace(/^\/+/, ''),
     backend, icon,
     window: Object.freeze(win),

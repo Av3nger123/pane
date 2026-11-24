@@ -100,6 +100,29 @@ test('manifest: publisher', () => {
   assert.throws(() => loadManifest(app('Acme\nInc')), /"publisher"/);
 });
 
+test('manifest: publisher object accepted', () => {
+  const app = (publisher) => tmpApp({ 'pane.json': JSON.stringify({ id: 'a', name: 'A', publisher }), 'ui/index.html': '' });
+  assert.deepEqual({ ...loadManifest(app({ name: 'Acme', domain: 'acme.com' })).publisher }, { name: 'Acme', domain: 'acme.com' });
+  assert.throws(() => loadManifest(app({ name: 'Acme', domain: 'https://acme.com' })), /"publisher.domain"/);
+  assert.throws(() => loadManifest(app({ name: 'Acme', domain: 'Acme.com:80' })), /"publisher.domain"/);
+  assert.throws(() => loadManifest(app({ name: '', domain: 'acme.com' })), /"publisher.name"/);
+});
+
+test('manifest: connect validated', () => {
+  const app = (connect) => tmpApp({ 'pane.json': JSON.stringify({ id: 'a', name: 'A', connect }), 'ui/index.html': '' });
+  assert.deepEqual([...loadManifest(app(undefined)).connect], []);
+  assert.deepEqual([...loadManifest(app(['https://api.acme.com', 'https://b.com:8443'])).connect], ['https://api.acme.com', 'https://b.com:8443']);
+  assert.throws(() => loadManifest(app(['https://a.com/x'])), /"connect"/);
+  assert.throws(() => loadManifest(app(['http://a.com'])), /"connect"/);
+  assert.throws(() => loadManifest(app('https://a.com')), /"connect" must be a list/);
+  assert.throws(() => loadManifest(app(Array.from({ length: 17 }, (_, i) => `https://a${i}.com`))), /"connect" can have at most 16/);
+});
+
+test('manifest: files permission accepted', () => {
+  const m = loadManifest(tmpApp({ 'pane.json': JSON.stringify({ id: 'a', name: 'A', permissions: ['files'] }), 'ui/index.html': '' }));
+  assert.deepEqual([...m.permissions], ['files']);
+});
+
 const PANE_DEP = { name: 'pane-runtime', spec: '^0.1.0' };
 
 test('every template produces a valid app, with and without a backend', () => {
