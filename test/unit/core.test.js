@@ -337,3 +337,22 @@ test('pane build writes the update file', { skip: process.platform === 'win32' }
   assert.equal(JSON.parse(fs.readFileSync(path.join(derived.outDir, 'latest.json'), 'utf8')).url, 'https://cdn.example.com/apps/upd/upd-0.1.0.paneapp');
   await assert.rejects(buildInstaller(dir, { updateUrl: 'http://dl.example.com/' }), /--update-url must be an https address/);
 });
+
+test('app keys and origins', () => {
+  const { appKey, appOrigin } = require('../../src/core/app-key');
+  const expected = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'host', 'crates', 'pane-core', 'tests', 'vectors', 'expected.json'), 'utf8'));
+  const k = appKey('a.example', 'x');
+  // same_domain_same_id_stable
+  assert.equal(k, appKey('a.example', 'x'));
+  // same_domain_different_id_differs
+  assert.notEqual(k, appKey('a.example', 'y'));
+  // different_domain_same_id_differs
+  assert.notEqual(k, appKey('b.example', 'x'));
+  // is_32_lowercase_base32
+  assert.match(k, /^[a-z2-7]{32}$/);
+  assert.equal(appOrigin('abc'), 'pane-app://abc');
+  // known answer, computed independently with shasum + python
+  assert.equal(appKey('acme.example', 'acme-procure'), 'wbmbn44sertmcosk26sn3q3ixyobyyra');
+  // matches_vector
+  assert.equal(appKey('vectors.example', 'com.vectors.app'), expected.appKey);
+});

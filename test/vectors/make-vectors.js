@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const { signApp, fingerprint } = require('../../src/core/app-signature');
 const crypto = require('crypto');
+const { appKey } = require('../../src/core/app-key');
 
 const OUT = path.join(__dirname, '..', '..', 'host', 'crates', 'pane-core', 'tests', 'vectors');
 const privatePem = fs.readFileSync(path.join(__dirname, 'test-key.pem'), 'utf8');
@@ -48,5 +49,6 @@ fs.writeFileSync(path.join(OUT, 'expected.json'), `${JSON.stringify({
   id: ID,
   version: '0.1.0',
   fingerprint: fingerprint(privatePem),
+  appKey: appKey(PUBLISHER.domain, ID),
   keySha256Hex: crypto.createHash('sha256').update(spki).digest('hex'),
 }, null, 2)}\n`);
