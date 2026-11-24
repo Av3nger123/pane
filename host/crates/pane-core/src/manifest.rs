@@ -103,6 +103,12 @@ pub fn parse_manifest(json: &str) -> Result<Manifest, ManifestError> {
 
 /// `dev: true` also allows `http://localhost[:port]` in "connect".
 pub fn parse_manifest_dev(json: &str, dev: bool) -> Result<Manifest, ManifestError> {
+    parse_manifest_opts(json, dev, false)
+}
+
+/// `local_publisher: true` also allows a publisher domain of `localhost:<port>` or
+/// `127.0.0.1:<port>`; only for hosts running with the localhost switch on (dev and tests).
+pub fn parse_manifest_opts(json: &str, dev: bool, local_publisher: bool) -> Result<Manifest, ManifestError> {
     let fail = |m: String| ManifestError { messages: vec![m] };
     let value: Value =
         serde_json::from_str(json).map_err(|e| fail(format!("pane.json is not valid JSON: {e}")))?;
@@ -110,7 +116,7 @@ pub fn parse_manifest_dev(json: &str, dev: bool) -> Result<Manifest, ManifestErr
         return Err(fail("pane.json must contain a JSON object.".into()));
     };
     let mut errors = Vec::new();
-    let manifest = build(&data, dev, &mut errors);
+    let manifest = build(&data, dev, local_publisher, &mut errors);
     match manifest {
         Some(m) if errors.is_empty() => Ok(m),
         _ => Err(ManifestError { messages: errors }),
@@ -125,7 +131,7 @@ fn present<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     data.get(key).filter(|v| !v.is_null())
 }
 
-fn build(data: &Map<String, Value>, dev: bool, errors: &mut Vec<String>) -> Option<Manifest> {
+fn build(data: &Map<String, Value>, dev: bool, local_publisher: bool, errors: &mut Vec<String>) -> Option<Manifest> {
     if data.contains_key("backend") {
         errors.push(
             "\"backend\" is not supported by the Pane host: move this logic to your server.".into(),
@@ -164,7 +170,7 @@ fn build(data: &Map<String, Value>, dev: bool, errors: &mut Vec<String>) -> Opti
     let icon = icon(data, errors);
     let window = window(data.get("window"), errors);
     let permissions = permissions(data.get("permissions"), errors);
-    let publisher = publisher(data.get("publisher"), errors);
+    let publisher = publisher(data.get("publisher"), local_publisher, errors);
     let connect = connect(data.get("connect"), dev, errors);
 
     let mut updates = None;
@@ -343,11 +349,23 @@ fn valid_domain(d: &str) -> bool {
         })
 }
 
-fn publisher(v: Option<&Value>, errors: &mut Vec<String>) -> Option<Publisher> {
+fn valid_local_domain(d: &str) -> bool {
+    match d.split_once(':') {
+        Some((h, port)) => {
+            (h == "localhost" || h == "127.0.0.1")
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+        None => false,
+    }
+}
+
+fn publisher(v: Option<&Value>, local: bool, errors: &mut Vec<String>) -> Option<Publisher> {
     match v {
         Some(Value::Object(p)) => {
             let name = p.get("name").and_then(Value::as_str).filter(|s| plain_text(s));
-            let domain = p.get("domain").and_then(Value::as_str).filter(|s| valid_domain(s));
+            let domain = p.get("domain").and_then(Value::as_str).filter(|s| valid_domain(s) || (local && valid_local_domain(s)));
             if name.is_none() {
                 errors.push("\"publisher.name\" must be text of 1–100 characters.".into());
             }

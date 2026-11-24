@@ -1,8 +1,12 @@
 pub mod app_key;
+pub mod archive;
 pub mod domain;
+pub mod home;
 pub mod net;
 pub mod manifest;
+pub mod publishers;
 pub mod signature;
+pub mod store;
 pub mod version;
 
 pub use manifest::{parse_manifest, Manifest, ManifestError};
