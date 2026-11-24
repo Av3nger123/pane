@@ -43,6 +43,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "vectors": "node test/vectors/make-vectors.js",
     "test": "node --test test/unit/*.test.js",
     "smoke": "node test/e2e/smoke.js",
     "test:templates": "node test/e2e/templates.js",

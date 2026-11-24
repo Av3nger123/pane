@@ -1,0 +1,6 @@
+{
+  "format": 1,
+  "publicKey": "MCowBQYDK2VwAyEAYJPkciuH2lsgUkLOdiZ8da8y6bpIBg96hAglFu1iEoM=",
+  "signed": "{\"format\":1,\"id\":\"com.vectors.app\",\"version\":\"0.1.0\",\"publisher\":\"Vector Test\",\"files\":[[\"app.js\",\"sha256:7e84eadf0a71c7d4f2bb785f7283ee03544eea0936c770359f69afa4b68b27d3\"],[\"assets/data.txt\",\"sha256:6667b2d1aab6a00caa5aee5af8ad9f1465e567abf1c209d15727d57b3e8f6e5f\"],[\"index.html\",\"sha256:3fba2273280c1a2ef69ff9e0d7ebf19a10bc10627a0745789b6be1773287b088\"],[\"pane.json\",\"sha256:3258a0c06192de8fc23af55b674cf98dd2f26eeb47404e0391f519b9efaeaef2\"]]}",
+  "signature": "xccJdxuUNzVKu/9zN0C1JQ2AzYdsGnGvMTI26W6XnCShDdEZmH2dP9D0S5f0ZDnDx9zlkIe5bjv+PYNLyMC3CQ=="
+}

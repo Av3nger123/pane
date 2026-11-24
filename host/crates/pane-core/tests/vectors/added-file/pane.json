@@ -1,0 +1,11 @@
+{
+  "id": "com.vectors.app",
+  "name": "Vector App",
+  "version": "0.1.0",
+  "start": "index.html",
+  "publisher": {
+    "name": "Vector Test",
+    "domain": "vectors.example"
+  },
+  "connect": []
+}
