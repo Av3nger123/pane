@@ -55,8 +55,8 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// Like [`fetch`], with the localhost switch passed in instead of read from the environment.
-pub fn fetch_with(url: &Url, max_bytes: usize, allow_localhost: bool) -> Result<Vec<u8>, NetError> {
+/// Follows redirects (same origin only) and returns the final successful response.
+fn get_response(url: &Url, allow_localhost: bool) -> Result<ureq::Response, NetError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(TIMEOUT).build();
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
@@ -79,15 +79,66 @@ pub fn fetch_with(url: &Url, max_bytes: usize, allow_localhost: bool) -> Result<
             current = next;
             continue;
         }
-        let mut body = Vec::new();
-        resp.into_reader()
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| NetError::Connection(e.to_string()))?;
-        if body.len() > max_bytes {
-            return Err(NetError::TooLarge(max_bytes));
-        }
-        return Ok(body);
+        return Ok(resp);
     }
     Err(NetError::TooManyRedirects)
+}
+
+/// Like [`fetch`], with the localhost switch passed in instead of read from the environment.
+pub fn fetch_with(url: &Url, max_bytes: usize, allow_localhost: bool) -> Result<Vec<u8>, NetError> {
+    let resp = get_response(url, allow_localhost)?;
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| NetError::Connection(e.to_string()))?;
+    if body.len() > max_bytes {
+        return Err(NetError::TooLarge(max_bytes));
+    }
+    Ok(body)
+}
+
+/// Streams the body into `dest` (created, truncated) without holding it in memory, stopping
+/// with `TooLarge` past `max_bytes`. Returns the lowercase sha256 hex of what was written.
+/// `progress` gets the fraction done when the server states a length, and 1.0 at the end.
+/// The caller owns `dest` and removes it on error.
+pub fn download_to_file(
+    url: &Url,
+    dest: &std::path::Path,
+    max_bytes: u64,
+    allow_localhost: bool,
+    progress: &dyn Fn(f64),
+) -> Result<String, NetError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let resp = get_response(url, allow_localhost)?;
+    let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
+    if total.is_some_and(|n| n > max_bytes) {
+        return Err(NetError::TooLarge(max_bytes as usize));
+    }
+    let io_err = |e: std::io::Error| NetError::Connection(e.to_string());
+    let mut out = std::fs::File::create(dest).map_err(io_err)?;
+    let mut reader = resp.into_reader().take(max_bytes + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+        if done > max_bytes {
+            return Err(NetError::TooLarge(max_bytes as usize));
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(io_err)?;
+        if let Some(t) = total {
+            progress((done as f64 / t as f64).min(1.0));
+        }
+    }
+    out.flush().map_err(io_err)?;
+    progress(1.0);
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }

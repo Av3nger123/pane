@@ -31,6 +31,8 @@ pub enum StoreError {
     DomainChanged { id: String, installed: String, offered: String },
     #[error("{id} {offered} is not newer than the installed version {installed}.")]
     NotNewer { id: String, installed: String, offered: String },
+    #[error("The installed version of {id} cannot be read (\"current\" says {text:?}). Nothing was changed.")]
+    CurrentUnreadable { id: String, text: String },
     #[error(transparent)]
     PublishersDamaged(PublishersError),
     #[error("Could not use the Pane folder: {0}")]
@@ -93,6 +95,10 @@ impl Store {
         self
     }
 
+    pub fn localhost_allowed(&self) -> bool {
+        self.allow_localhost
+    }
+
     pub fn home(&self) -> &Path {
         &self.home
     }
@@ -117,6 +123,18 @@ impl Store {
 
     fn unpack_and_check(&self, paneapp: &Path, dir: &Path) -> Result<Pending, StoreError> {
         archive::extract_tar_gz(paneapp, dir)?;
+        let (manifest, signer) = self.read_and_verify(dir)?;
+        let domain = manifest.publisher.domain.clone();
+        // The domain must list this key now. A key that differs from the recorded one is a
+        // rotation, allowed because the domain vouches for it.
+        verify_publisher_with(&domain, &signer, &manifest.id, self.allow_localhost)?;
+        self.check_newer(&manifest)?;
+        let key = app_key(&domain, &manifest.id);
+        Ok(Pending { manifest, signer, app_key: key, dir: dir.to_path_buf() })
+    }
+
+    /// Manifest, signature and the recorded-domain rule, all from local files.
+    fn read_and_verify(&self, dir: &Path) -> Result<(Manifest, Signer), StoreError> {
         // Belt and braces: the signature file must be a plain file (extraction already
         // refuses links, but verify_bundle follows a link at this one path).
         if let Ok(meta) = fs::symlink_metadata(dir.join(SIGNATURE_FILE)) {
@@ -142,29 +160,41 @@ impl Store {
                 });
             }
         }
-        // The domain must list this key now. A key that differs from the recorded one is a
-        // rotation, allowed because the domain vouches for it.
-        verify_publisher_with(&domain, &signer, &manifest.id, self.allow_localhost)?;
-        self.check_newer(&manifest)?;
-        let key = app_key(&domain, &manifest.id);
-        Ok(Pending { manifest, signer, app_key: key, dir: dir.to_path_buf() })
+        Ok((manifest, signer))
     }
 
-    fn current_version(&self, id: &str) -> Option<String> {
-        let text = fs::read_to_string(self.app_dir(id).join("current")).ok()?;
-        let t = text.trim();
-        (!t.is_empty()).then(|| t.to_string())
+    /// The version `current` points at. A missing `current` means nothing is installed; one
+    /// that exists but is not a version is an error, so it can never read as "not installed".
+    fn current_version(&self, id: &str) -> Result<Option<version::Version>, StoreError> {
+        let text = match fs::read_to_string(self.app_dir(id).join("current")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        match version::parse(&text) {
+            Some(v) => Ok(Some(v)),
+            None => Err(StoreError::CurrentUnreadable { id: id.to_string(), text: text.trim().to_string() }),
+        }
     }
 
     fn check_newer(&self, m: &Manifest) -> Result<(), StoreError> {
-        if let Some(cur) = self.current_version(&m.id) {
-            if let Some(have) = version::parse(&cur) {
-                if version::compare(&m.version, &have) != std::cmp::Ordering::Greater {
-                    return Err(StoreError::NotNewer { id: m.id.clone(), installed: cur, offered: m.version.to_string() });
-                }
+        if let Some(have) = self.current_version(&m.id)? {
+            if version::compare(&m.version, &have) != std::cmp::Ordering::Greater {
+                return Err(StoreError::NotNewer { id: m.id.clone(), installed: have.to_string(), offered: m.version.to_string() });
             }
         }
         Ok(())
+    }
+
+    /// Local-only checks of an unpacked bundle that was verified earlier (a staged update at
+    /// launch): signature, manifest, the recorded domain for this id, and strictly newer than
+    /// `current`. No network. Whether the domain still lists the signing key was checked by
+    /// `inspect` when the bundle was staged.
+    pub(crate) fn pending_from_dir(&self, dir: &Path) -> Result<Pending, StoreError> {
+        let (manifest, signer) = self.read_and_verify(dir)?;
+        self.check_newer(&manifest)?;
+        let key = app_key(&manifest.publisher.domain, &manifest.id);
+        Ok(Pending { manifest, signer, app_key: key, dir: dir.to_path_buf() })
     }
 
     /// Moves the checked bundle into place. The previous version's folder is kept.
@@ -218,8 +248,7 @@ impl Store {
         if !safe_id(id) {
             return None;
         }
-        let ver = self.current_version(id)?;
-        version::parse(&ver)?;
+        let ver = self.current_version(id).ok()??.to_string();
         let dir = self.app_dir(id).join(&ver);
         let manifest = parse_manifest_opts(&fs::read_to_string(dir.join("pane.json")).ok()?, false, self.allow_localhost).ok()?;
         if manifest.id != id {
