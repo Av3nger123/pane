@@ -65,12 +65,49 @@ pub fn verify_publisher_with(
     allow_localhost: bool,
 ) -> Result<(), DomainError> {
     let unreachable = |reason: String| DomainError::Unreachable { domain: domain.to_string(), reason };
-    let is_local = allow_localhost
-        && (domain.starts_with("localhost:") || domain.starts_with("127.0.0.1:"));
-    let scheme = if is_local { "http" } else { "https" };
-    let url = Url::parse(&format!("{scheme}://{domain}/.well-known/pane.json"))
-        .map_err(|_| unreachable("that is not a valid domain".to_string()))?;
+    let invalid = || DomainError::Malformed { domain: domain.to_string() };
+    let local = allow_localhost && valid_local_domain(domain);
+    if !local && !valid_dns_domain(domain) {
+        return Err(invalid());
+    }
+    let scheme = if local { "http" } else { "https" };
+    let url = Url::parse(&format!("{scheme}://{domain}/.well-known/pane.json")).map_err(|_| invalid())?;
+    let host_part = domain.split(':').next().unwrap_or("");
+    if url.host_str() != Some(host_part)
+        || url.path() != "/.well-known/pane.json"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
     let bytes = net::fetch_with(&url, MAX_DOC_BYTES, allow_localhost).map_err(|e: NetError| unreachable(e.to_string()))?;
     let text = String::from_utf8(bytes).map_err(|_| DomainError::Malformed { domain: domain.to_string() })?;
     check_named(domain, &text, &signer.key_sha256_hex, app_id)
+}
+
+/// Production domains: lowercase DNS labels only, at least two, no port.
+fn valid_dns_domain(d: &str) -> bool {
+    let labels: Vec<&str> = d.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Dev only: `localhost:<port>` or `127.0.0.1:<port>`.
+fn valid_local_domain(d: &str) -> bool {
+    match d.split_once(':') {
+        Some((h, port)) => {
+            (h == "localhost" || h == "127.0.0.1")
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+        None => false,
+    }
 }

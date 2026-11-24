@@ -1,6 +1,7 @@
 use std::thread;
 
 use pane_core::domain::{check_domain_doc, verify_publisher_with, DomainError};
+use pane_core::net::{self, NetError};
 use pane_core::signature::Signer;
 
 const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -102,9 +103,21 @@ fn oversize_doc_rejected() {
         r.respond(tiny_http::Response::from_string("x".repeat(65 * 1024))).unwrap();
     });
     let d = format!("127.0.0.1:{port}");
+    let url = url::Url::parse(&format!("http://{d}/.well-known/pane.json")).unwrap();
+    assert!(matches!(net::fetch_with(&url, 64 * 1024, true), Err(NetError::TooLarge(_))));
     let e = verify_publisher_with(&d, &signer(), "app", true).unwrap_err();
-    assert!(matches!(e, DomainError::Unreachable { .. } | DomainError::Malformed { .. }));
+    assert!(matches!(&e, DomainError::Unreachable { reason, .. } if reason.contains("too much")), "{e}");
     assert!(e.to_string().contains(&d));
+}
+
+#[test]
+fn oversize_without_content_length_rejected() {
+    let port = serve(|r| {
+        let data = std::io::Cursor::new(vec![b'x'; 200 * 1024]);
+        r.respond(tiny_http::Response::new(tiny_http::StatusCode(200), vec![], data, None, None)).unwrap();
+    });
+    let url = url::Url::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+    assert!(matches!(net::fetch_with(&url, 64 * 1024, true), Err(NetError::TooLarge(_))));
 }
 
 #[test]
@@ -123,18 +136,57 @@ fn cross_host_redirect_rejected() {
 
 #[test]
 fn same_host_redirect_followed() {
-    let port_cell = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
     let body = doc(&[KEY], None);
-    let p2 = port_cell.clone();
     let port = serve(move |r| {
         if r.url() == "/.well-known/pane.json" {
             let h = tiny_http::Header::from_bytes("Location", "/moved.json").unwrap();
             r.respond(tiny_http::Response::empty(302).with_header(h)).unwrap();
         } else {
-            let _ = p2.load(std::sync::atomic::Ordering::SeqCst);
             r.respond(tiny_http::Response::from_string(body.clone())).unwrap();
         }
     });
-    port_cell.store(port, std::sync::atomic::Ordering::SeqCst);
     assert!(verify_publisher_with(&format!("127.0.0.1:{port}"), &signer(), "app", true).is_ok());
+}
+
+#[test]
+fn too_many_redirects_rejected() {
+    let port = serve(|r| {
+        let h = tiny_http::Header::from_bytes("Location", "/again").unwrap();
+        r.respond(tiny_http::Response::empty(302).with_header(h)).unwrap();
+    });
+    let url = url::Url::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+    let e = net::fetch_with(&url, 100, true).unwrap_err();
+    assert!(matches!(e, NetError::TooManyRedirects), "{e}");
+}
+
+#[test]
+fn https_to_http_is_not_same_origin() {
+    let a = url::Url::parse("https://example.com/a").unwrap();
+    assert!(!net::same_origin(&a, &url::Url::parse("http://example.com/a").unwrap()));
+    assert!(!net::same_origin(&a, &url::Url::parse("https://example.com:8443/a").unwrap()));
+    assert!(net::same_origin(&a, &url::Url::parse("https://example.com/b").unwrap()));
+}
+
+#[test]
+fn empty_apps_list_excludes_everything() {
+    let e = check_domain_doc(&doc(&[KEY], Some(&[])), KEY, "app").unwrap_err();
+    assert!(matches!(e, DomainError::AppNotListed { .. }));
+}
+
+#[test]
+fn bad_domains_rejected_without_network() {
+    // A listener that fails the test if anything connects.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    l.set_nonblocking(true).unwrap();
+    for d in ["evil.com/x", "a@b", "x:443", "evil.com#", "evil.com?x", "evil.com\\x", "a b.com", "Evil.com", "localhost", "a..com", "-a.com"] {
+        let e = verify_publisher_with(d, &signer(), "app", false).unwrap_err();
+        assert!(matches!(e, DomainError::Malformed { .. }), "{d}: {e}");
+        assert!(e.to_string().contains(d), "{d}: {e}");
+    }
+    for d in [format!("127.0.0.1:{port}/x"), format!("a@127.0.0.1:{port}"), format!("localhost:{port}?x"), "localhost:abc".to_string(), "evil.com:80".to_string()] {
+        let e = verify_publisher_with(&d, &signer(), "app", true).unwrap_err();
+        assert!(matches!(e, DomainError::Malformed { .. }), "{d}: {e}");
+    }
+    assert!(l.accept().is_err(), "something connected");
 }
