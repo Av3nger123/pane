@@ -269,6 +269,36 @@ impl Store {
         apps
     }
 
+    /// Removes version folders other than the one `current` points at. Called after the
+    /// installed version has loaded once, so the previous version is kept until then.
+    /// Only entries named like a version are touched (not `staged`, its marker or anything
+    /// else); a link is removed as a link, never followed. Returns the names removed.
+    pub fn prune_old_versions(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        if !safe_id(id) {
+            return Ok(vec![]);
+        }
+        let Some(current) = self.current_version(id)? else { return Ok(vec![]) };
+        let current = current.to_string();
+        let dir = self.app_dir(id);
+        let mut removed = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if name == current || version::parse(&name).is_none() {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+            removed.push(name);
+        }
+        Ok(removed)
+    }
+
     /// Removes the app. Its data stays unless `purge`, which also forgets the publisher.
     pub fn uninstall(&self, id: &str, purge: bool) -> Result<(), StoreError> {
         if !safe_id(id) {

@@ -51,7 +51,8 @@
     "test:installers": "node test/e2e/installers.js",
     "test:signing": "node test/e2e/signing.js",
     "test:updates": "node test/e2e/updates.js",
-    "test:keychain": "node test/e2e/keychain.js"
+    "test:keychain": "node test/e2e/keychain.js",
+    "test:host": "node test/e2e/host-window.js"
   },
   "dependencies": {
     "electron": "45.2.3"

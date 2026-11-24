@@ -353,3 +353,38 @@ fn damaged_publishers_json_stops_install() {
         assert_eq!(fs::read_to_string(home.join("publishers.json")).unwrap(), bad, "file left alone");
     }
 }
+
+#[test]
+fn prune_old_versions_keeps_current_and_staged() {
+    let e = env();
+    let k = Key::new(1);
+    let d = Domain::start(&[&k]);
+    e.install(&e.archive("v1", &d.name, "1.0.0", Some(&k))).unwrap();
+    e.install(&e.archive("v2", &d.name, "1.1.0", Some(&k))).unwrap();
+    e.install(&e.archive("v3", &d.name, "2.0.0", Some(&k))).unwrap();
+    let app_dir = e.root.join("home/apps").join(ID);
+    // Things that are not old versions stay: a staged update, its marker, other names.
+    fs::create_dir_all(app_dir.join("staged")).unwrap();
+    fs::write(app_dir.join("staged.json"), "{}").unwrap();
+    fs::create_dir_all(app_dir.join("notes")).unwrap();
+    // A link named like a version is removed as a link only; its target is untouched.
+    let outside = e.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, app_dir.join("0.9.0")).unwrap();
+
+    let mut removed = e.store.prune_old_versions(ID).unwrap();
+    removed.sort();
+    #[cfg(unix)]
+    assert_eq!(removed, ["0.9.0", "1.0.0", "1.1.0"]);
+    assert!(!app_dir.join("1.0.0").exists() && !app_dir.join("1.1.0").exists());
+    assert!(app_dir.join("2.0.0/index.html").is_file());
+    assert!(app_dir.join("staged").is_dir() && app_dir.join("staged.json").is_file() && app_dir.join("notes").is_dir());
+    assert!(outside.join("keep.txt").is_file());
+    assert_eq!(e.store.get(ID).unwrap().manifest.version.to_string(), "2.0.0");
+    // Nothing installed, an unsafe id, or nothing to prune: no error, nothing removed.
+    assert!(e.store.prune_old_versions(ID).unwrap().is_empty());
+    assert!(e.store.prune_old_versions("nope").unwrap().is_empty());
+    assert!(e.store.prune_old_versions("../x").unwrap().is_empty());
+}
