@@ -1,4 +1,6 @@
 pub mod app_key;
+pub mod domain;
+pub mod net;
 pub mod manifest;
 pub mod signature;
 pub mod version;
