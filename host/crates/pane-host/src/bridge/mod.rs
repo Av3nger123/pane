@@ -15,6 +15,7 @@ pub mod external;
 pub mod fs_handles;
 pub mod menus;
 pub mod notify;
+pub mod native_gate;
 pub mod permissions;
 pub mod secrets;
 pub mod shell;

@@ -260,6 +260,9 @@ pub fn open_app_window(
         })
         .with_url(url)
         .with_initialization_script(init)
+        // Fail closed: wry grants media capture when no handler is set. The host's own hook
+        // (media_capture) answers for real; this only covers the case it did not install.
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
         .with_ipc_handler(move |req: Request<String>| {
             // Only the app's own page may call the host: not about:blank or srcdoc frames,
             // not another origin.
@@ -321,7 +324,7 @@ pub fn open_app_window(
 
     #[cfg(debug_assertions)]
     crate::test_hooks::trust_test_ca(&webview);
-    crate::media_capture::install(&webview, window_bridge.clone(), proxy.clone());
+    crate::media_capture::install(&webview, window_bridge.clone(), proxy.clone())?;
 
     Ok(AppWindow { window, webview, name: app.manifest.name.clone(), start_url, spec: opts.clone(), safe, bridge: window_bridge })
 }

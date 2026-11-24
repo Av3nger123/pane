@@ -739,6 +739,22 @@ async function main() {
     assert.equal(note.bad.code, 'invalid');
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, 'data', D.id, 'permissions.json'), 'utf8')), { notifications: true });
     ok(`pane.notify without a launcher bundle does not crash: ${note.ok.code}: ${note.ok.message}`);
+    // Geolocation from a same-origin frame's realm (no page-side wrapper there) must not yield
+    // a position for an app that did not declare it: the native hook denies.
+    const frameGeo = await d.page.eval(`
+      const f = document.body.appendChild(document.createElement('iframe'));
+      const w = f.contentWindow;
+      return await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve('no answer'), 8000);
+        try {
+          w.Geolocation.prototype.getCurrentPosition.call(navigator.geolocation,
+            () => { clearTimeout(timer); resolve('position'); },
+            (e) => { clearTimeout(timer); resolve('error ' + e.code); });
+        } catch (e) { clearTimeout(timer); resolve('threw ' + e.name); }
+      });`);
+    assert.notEqual(frameGeo, 'position');
+    console.log(`info  iframe-realm geolocation call on an app without "geolocation": ${frameGeo}`);
+    ok(`geolocation called through an iframe realm (bypassing the page wrapper) yields no position for an app without "geolocation" (${frameGeo})`);
     d.page.close();
     await quit(d.child);
 
