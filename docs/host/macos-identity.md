@@ -1,10 +1,12 @@
 # macOS per-app identity: decision
 
-**Decision: (a) one host process per app.** Each installed app gets a launcher bundle (`~/Applications/Pane Apps/<App>.app`, bundle id `dev.pane.app.<id>`) whose executable is an APFS clone of `pane-host`. Each app runs in its own host process, so its Dock tile, Cmd-Tab entry, menu bar name and notifications belong to that app. Option (b), one host process with a thin shim per app, does not put the host's windows under the shim's Dock tile without private API, so it fails the spike's condition.
+**Decision: (a) one host process per app.** Each installed app gets a launcher bundle (`~/Applications/Pane Apps/<App>.app`, bundle id `dev.pane.app.<id>`) whose executable starts as an APFS clone of `pane-host` and is then signed as that launcher (see Signing below). Each app runs in its own host process, so its Dock tile, Cmd-Tab entry, menu bar name and notifications belong to that app. Option (b), one host process with a thin shim per app, does not put the host's windows under the shim's Dock tile without private API, so it fails the spike's condition.
 
 Tasks 10 and 11 can go ahead as planned, since they assume (a).
 
 Spike: 2026-11-24, Apple M4, macOS 26 (Darwin 25.5), rustc 1.96, `tao` 0.37.3, `wry` 0.57.3. The spike code was throwaway and is not in the repo.
+
+The spike ran only on macOS 26. It was not run on macOS 14 or 15.
 
 ## What was built
 
@@ -53,9 +55,12 @@ These figures can't be compared directly with `bench/RESULTS.md` (Tauri 547 MB, 
 
 ## Consequences for the host
 
+- **How a launcher knows its app: an Info.plist key, `PaneAppId`.** Each launcher's `Info.plist` carries `PaneAppId` = the app's id. At startup the host reads it from its own bundle (`NSBundle.mainBundle` `objectForInfoDictionaryKey:`). LaunchServices passes no arguments on a Dock click, a Finder double-click or `open`, so a command-line argument can't carry the app id. `--app <id>` stays only as a CLI and test override, and wins over the key when given. **Verified in the spike:** the binary read its mode from its own `Info.plist` key `PaneSpikeMode` the same way. Bundles started by LaunchServices with `open <bundle>.app` logged the non-default values (`mode=shim` for Shimmed.app, `mode=host` for Pane Host.app) and each bundle's `CFBundleDisplayName` (Alpha, Beta). The same binary started directly from `Contents/MacOS/<name>` (the memory runs) also read its own bundle's keys. Not separately tried: a real Dock click or a Finder double-click. Both go through the same LaunchServices launch as `open`.
 - **The launcher is the host.** "Hands off to the running host" in the design becomes: the launcher's executable *is* `pane-host`, started by LaunchServices as that app. LaunchServices gives one instance per bundle id for free, and reopen events, `open` URLs and files arrive at the app's own process. A separate `Pane` process (its own bundle) handles install and the app list. Task 10's routing is per process: each process serves exactly one app and has no app table to route through.
 - **Shared state is cross-process.** The installed-apps registry, update checks and Pane self-update must be safe when several host processes run at once. Use file locks and atomic renames, and have one process own the update check. This is not a single-process design.
-- **Signing.** Every launcher must be signed (ad hoc works for Dock, Cmd-Tab and the notification request). As today in `src/packaging/launchers/macos.js`, a stable per-computer identity keeps the keychain ACLs for `pane.secrets` valid across rebuilds. Each app's distinct code identity also scopes keychain items per app naturally.
+- **Signing.** Every launcher must be signed. **Verified:** ad-hoc signed clones work for the Dock, Cmd-Tab and the notification permission request. Signing writes a new signature into the cloned executable, and the signature covers that bundle's `Info.plist`. So each launcher's code identity is its own, not `pane-host`'s, and a clone can't be re-signed without getting a new identity. An ad-hoc identity is only a hash of the signed contents (cdhash). It changes whenever the launcher is rebuilt, including on every host update.
+  - **Inferred, not tested:** signing launchers with a stable per-computer certificate, as `src/packaging/launchers/macos.js` does today, keeps the keychain ACLs for `pane.secrets` valid across rebuilds. Each app's distinct code identity would also scope keychain items per app. With ad-hoc clones, keychain items may prompt or become unreadable after a rebuild or host update.
+  - Keychain behaviour with ad-hoc or certificate-signed clones was **not tested** in this spike. It is the job of Task 11's manual check.
 - **Memory.** About 36 MB per extra idle app over a shared process, for the per-process WebKit GPU and Networking services and the host itself. This still undercuts the Electron-based Pane by a wide margin. The design's freeze-and-discard of hidden web views reduces WebContent, not the fixed per-process part. Per-app `WKWebsiteDataStore` was not exercised. It may change the Networking-process count in the one-process reference.
 
 ## Verified vs. not verified
