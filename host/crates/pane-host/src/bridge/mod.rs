@@ -218,13 +218,26 @@ pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Ids stay below 2^53, so they survive a round trip through JavaScript numbers.
 const MAX_ID: u64 = (1 << 53) - 1;
 
+/// The `id` of a message that starts `{"id":<digits>` (nothing else is read, so this is cheap
+/// even for a huge body).
+fn leading_id(body: &str) -> Option<u64> {
+    let rest = body.trim_start().strip_prefix('{')?.trim_start().strip_prefix("\"id\"")?.trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).take(17).collect();
+    digits.parse::<u64>().ok().filter(|id| *id <= MAX_ID)
+}
+
 /// Reads one posted message. `Err((id, error))` carries the id when it could be read, so the
 /// page's promise can be rejected; with no id the message is dropped.
 pub fn parse_call(body: &str) -> Result<Call, (Option<u64>, BridgeError)> {
+    // The page always writes `id` first, so a message that is too large or cannot be parsed
+    // (serde_json stops at 128 levels of nesting) can still be answered: the call's promise
+    // must settle, not hang.
+    let unparsable = |why: &str| (leading_id(body), BridgeError::invalid(why));
     if body.len() > MAX_MESSAGE_BYTES {
-        return Err((None, BridgeError::invalid("The message is too large.")));
+        return Err(unparsable("The message is too large (over 4 MB)."));
     }
-    let v: Value = serde_json::from_str(body).map_err(|_| (None, BridgeError::invalid("The message is not JSON.")))?;
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| unparsable("The message could not be read: it is not JSON, or its values are nested more than 128 levels deep."))?;
     let Value::Object(mut m) = v else {
         return Err((None, BridgeError::invalid("The message must be an object.")));
     };

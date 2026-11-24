@@ -460,3 +460,21 @@ fn relaunch_waits_for_the_old_process() {
 fn emit_script_is_safe_without_the_bridge() {
     assert_eq!(pane_host::bridge::emit_script("pane:update-progress", &json!(0.5)), r#"window.__pane&&window.__pane.emit("pane:update-progress",0.5)"#);
 }
+
+#[test]
+fn oversize_and_unparsable_calls_are_rejected_with_their_id() {
+    // Over 4 MB: the id is still read from the front, so the page's promise settles.
+    let big = format!(r#"{{"id":12,"method":"store.set","args":["k","{}"]}}"#, "x".repeat(5 * 1024 * 1024));
+    let (id, e) = parse_call(&big).unwrap_err();
+    assert_eq!((id, e.code), (Some(12), "invalid"));
+    assert!(e.message.contains("too large"), "{}", e.message);
+    // Nested deeper than serde_json reads (128 levels).
+    let deep = format!(r#"{{"id":13,"method":"store.set","args":["k",{}1{}]}}"#, "[".repeat(200), "]".repeat(200));
+    let (id, e) = parse_call(&deep).unwrap_err();
+    assert_eq!((id, e.code), (Some(13), "invalid"));
+    assert!(e.message.contains("nested"), "{}", e.message);
+    // Whitespace before the id is fine; a missing or wild id is still dropped.
+    assert_eq!(parse_call(r#"  { "id" : 5, "method": 1"#).unwrap_err().0, Some(5));
+    assert_eq!(parse_call(r#"{"method":"x","id":5, bad"#).unwrap_err().0, None);
+    assert_eq!(parse_call(r#"{"id":99999999999999999999, bad"#).unwrap_err().0, None);
+}

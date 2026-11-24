@@ -318,6 +318,21 @@ async function main() {
         file: await code(pane.openExternal('file:///Applications/Calculator.app')),
         origin: await code(pane.window.open('https://example.com/x')),
       };`);
+    // Calls the host cannot read still settle: over 4 MB (the Rust side is covered by a unit
+    // test) and nested deeper than 128 levels.
+    const unreadable = await a.page.eval(`
+      const code = async (p) => { try { await p; return 'resolved'; } catch (e) { return e.code + ': ' + e.message; } };
+      let nested = 1;
+      for (let i = 0; i < 200; i++) nested = [nested];
+      const out = {
+        local: await code(pane.store.set('k', 'x'.repeat(5e6))),
+        deep: await code(pane.store.set('k', nested)),
+      };
+      return out;`);
+    assert.match(unreadable.local, /^invalid: The message is too large/);
+    assert.match(unreadable.deep, /^invalid: .*nested more than 128/);
+    ok(`pane.store.set("k", "x".repeat(5e6)) rejects (${unreadable.local}); 200-level nesting rejects (${unreadable.deep})`);
+
     assert.match(bad.key, /^invalid: /);
     assert.match(bad.big, /^failed: pane\.store is full \(1 MB\)/);
     assert.match(bad.file, /^invalid: /);

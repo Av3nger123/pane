@@ -15,13 +15,16 @@
   const stringify = JSON.stringify;
   const pending = new Map();
   const listeners = { 'pane:update-progress': new Set(), 'pane:update-ready': new Set(), 'pane:open': new Set() };
+  const MAX_MESSAGE = 4 * 1024 * 1024;
   let nextId = 1;
 
   const call = (method, ...args) => new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
     try {
-      post(stringify({ id, method, args }));
+      const text = stringify({ id, method, args });
+      if (text.length > MAX_MESSAGE) throw Object.assign(new Error('The message is too large (over 4 MB).'), { code: 'invalid' });
+      post(text);
     } catch (err) {
       pending.delete(id);
       reject(err);
